@@ -109,3 +109,23 @@ A focused review of the thermostat code found:
   - the label reads "Room temperature" when heating/cooling activity is unknown.
 
 Tested in the emulator in both modes: the newer interface, and a controller that refuses it and only answers classic commands.
+
+## 9. "Review overall for anything overlooked" (v1.0.10)
+
+An independent reviewer compared the whole app with aiovantage. Each finding was checked before fixing:
+- **Multi-controller systems.** Only the connected controller's objects were listed. aiovantage asks every controller: it gets the peer list from `GetSysInfo` and adds the `<?Master n?>` prefix to each request. The app now does the same and drops duplicates.
+- **A late `R:ERROR` answered the next command.** After a timeout, the error that arrives late (which doesn't say what it's for) was taken as the answer to the next command. This could, for example, switch a thermostat to the classic commands for no reason. Timed-out commands are now tracked, and late errors are attributed to them.
+- **A thermostat poll could undo a tap.** A poll that started before the user's change could briefly put the old value back. Polls now discard their results if a change was made meanwhile.
+- **A set-point tap could be lost.** A tap was dropped if the user left the screen within 0.7 s. It's now sent when the card goes away.
+- **A missing password could look like an outage.** A controller that hangs up instead of answering is now reported as "requires a username and password", rather than retried forever.
+- **Relay detection** now uses aiovantage's exact list (plus motors).
+- **Faster start.** Settings and the device cache load off the main thread, and the app logs in for commands first, so controls work as soon as it's connected; the device list refreshes in the background.
+- **Network changes.** Switching networks (e.g. Wi-Fi to mobile data) reconnects at once. Only the network the app is on is watched.
+- **Docs:** the README now says correctly that CI refuses to publish an unsigned release.
+
+**Other things found by looking beyond the code:**
+- The app used Android's built-in compass icon. It now has its own adaptive launcher icon, a house with a light bulb, which also appears on the Android 12+ splash screen.
+- It was renamed to "MyVantage", because "Vantage Control" was cut off in the launcher.
+- The launch window no longer flashes dark in light mode.
+
+The owner asked for a personal photo as the app icon. The repo is public, so that is on hold until they confirm the photo may be published there.

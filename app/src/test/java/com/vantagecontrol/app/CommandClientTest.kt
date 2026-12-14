@@ -55,6 +55,8 @@ class CommandClientTest {
                 // Answers GETLOAD late: the reply arrives only after the next command is sent.
                 verb == "SLOWLOAD" -> { Thread.sleep(400); c.send("R:GETLOAD ${line.split(' ')[1]} 11.000\r\n") }
                 verb == "BAD" -> c.send("R:ERROR:7 Invalid Object\r\n")
+                // Errors only after a delay, so the error arrives while the next command waits.
+                verb == "SLOWBAD" -> { Thread.sleep(400); c.send("R:ERROR:20 Object Offline\r\n") }
                 verb == "DROP" -> { c.socket.close(); break }
                 else -> c.send("R:$verb\r\n")
             }
@@ -196,6 +198,17 @@ class CommandClientTest {
             // The late heat set point reply (same object, other method) must not answer this one.
             assertEquals("R:INVOKE 50 25.000 Thermostat.GetCoolSetPoint",
                 c.send("INVOKE 50 Thermostat.GetCoolSetPoint", timeoutMs = 2_000))
+            c.close()
+        }
+    }
+
+    @Test fun lateErrorIsNotTakenAsAnswerToTheNextCommand() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope, replyTimeoutMs = 200); c.connect()
+            try { c.send("SLOWBAD 1"); fail() } catch (e: VantageException) { }
+            // The fake handles commands in order: SLOWBAD's R:ERROR arrives first, while GETLOAD waits.
+            // It belongs to the timed-out command, so GETLOAD must get its own reply.
+            assertEquals("R:GETLOAD 2 50.000", c.send("GETLOAD 2", timeoutMs = 2_000))
             c.close()
         }
     }

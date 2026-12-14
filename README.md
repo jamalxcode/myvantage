@@ -53,7 +53,7 @@ Vantage's own apps need controller firmware 4.x, but a 3.x controller still has 
 | **ACI / Config** | 2001 / 2010 | XML RPC | Listing objects: areas, loads, blinds, tasks |
 | **Host Commands** | 3001 / 3010 | Line-based text | Control and live status |
 
-**Config (ACI) flow:** `ILogin.Login`, then `IConfiguration.OpenFilter` (by object type). `GetFilterResults` is called repeatedly (50 per page, whole objects) until it comes back empty, then `CloseFilter`. Objects are parsed one at a time with a SAX parser, so a malformed object is skipped instead of failing the whole page. The fields used are `VID`, `Name`/`DName`, `Area`, `LoadType` and `Parent` (with its `Position` attribute).
+**Config (ACI) flow:** `ILogin.Login`, then `IIntrospection.GetSysInfo` (other controllers in the system), then `IConfiguration.OpenFilter` (by object type). `GetFilterResults` is called repeatedly (50 per page, whole objects) until it comes back empty, then `CloseFilter`. Objects are parsed one at a time with a SAX parser, so a malformed object is skipped instead of failing the whole page. The fields used are `VID`, `Name`/`DName`, `Area`, `LoadType` and `Parent` (with its `Position` attribute).
 
 Object types fetched (same lists as aiovantage):
 - Areas: `Area`
@@ -145,6 +145,7 @@ CI runs them before every release:
 - **Confirmed on a real controller** (InFusion, firmware 3.6.0.7): lights, shutters and curtains.
 - **Thermostats** were added afterwards and so far are tested only against the simulated controller. If something doesn't respond, check the Console tab for `R:ERROR` replies.
 - Temperatures are shown in °C (Vantage works in Celsius internally).
+- **Systems with more than one controller:** objects are listed from every controller, as aiovantage does: each is asked with a `<?Master n?>` request prefix, using the peer list from `GetSysInfo`. Not yet tested on such a system. Live status for objects on the other controllers depends on the controller the app connects to passing it on.
 - Blind position reporting may vary by blind type (e.g. some Somfy children).
 - `targetSdk` is 35. Raising it to 37+ turns on Android 17's local network protection, and the app would then have to request `ACCESS_LOCAL_NETWORK`.
 - Not yet supported: fan speeds on HVAC gateway zones, RGB / color-temperature loads, sensors, keypad buttons, GMem variables. aiovantage covers all of these and is the reference for adding them.
@@ -168,7 +169,7 @@ echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs on every push to `main`. It builds a signed release APK with version `1.0.<run number>`, then publishes it as GitHub release `v1.0.<run number>`, attached as `VantageControl.apk`. That's why the download link above always points to the newest build.
 
-Signing uses two repo secrets: `KEYSTORE_BASE64` (the base64-encoded `.jks`) and `KEYSTORE_PASSWORD` (key alias `myvantage`). Every release is signed with the same key, so updates install over each other. If the secrets are missing, CI falls back to debug signing and prints a warning.
+Signing uses two repo secrets: `KEYSTORE_BASE64` (the base64-encoded `.jks`) and `KEYSTORE_PASSWORD` (key alias `myvantage`). Every release is signed with the same key, so updates install over each other. If the secrets are missing, the release job fails instead of publishing an APK that couldn't update the installed app.
 
 ## Credits
 

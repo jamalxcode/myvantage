@@ -46,6 +46,9 @@ import javax.xml.parsers.SAXParserFactory
 
 open class VantageException(msg: String, cause: Throwable? = null) : Exception(msg, cause)
 
+/** The controller closed the connection (end of stream). */
+class ClosedByControllerException : VantageException("Connection closed by controller")
+
 /** Bad or missing credentials. Retrying won't help, so the session stops. */
 class LoginException(
     msg: String = "Login failed: wrong username or password. The user also needs Read State, " +
@@ -164,7 +167,7 @@ internal fun InputStream.readUntil(terminator: ByteArray, limit: Int = 16 shl 20
     val t = terminator.size
     while (true) {
         val b = read()
-        if (b < 0) throw VantageException("Connection closed by controller")
+        if (b < 0) throw ClosedByControllerException()
         if (n == buf.size) {
             if (n >= limit) throw VantageException("Response from controller is too large")
             buf = buf.copyOf(minOf(n * 2, limit))
@@ -191,6 +194,13 @@ class ConfigClient(
 ) : Closeable {
     @Volatile private var socket: Socket? = null
     @Volatile private var closed = false
+    /**
+     * Other controllers ("masters") in a multi-controller system, from GetSysInfo's <Peers><App>.
+     * Each one is asked for its own objects, as aiovantage does (`<?Master n?>` request prefix).
+     */
+    @Volatile var peers: List<Int> = emptyList()
+        private set
+    private var askSysInfo = true
     private var input: InputStream? = null
     private var output: OutputStream? = null
 
@@ -212,12 +222,29 @@ class ConfigClient(
             val ok = Regex("<return>\\s*(true|false)\\s*</return>", RegexOption.IGNORE_CASE)
                 .find(resp)?.groupValues?.get(1)?.lowercase()
             if (ok != "true") { reset(); throw LoginException() }
-        } else {
+        }
+        val sysInfo = "<IIntrospection><GetSysInfo><call></call></GetSysInfo></IIntrospection>\n"
+        if (s.username.isEmpty()) {
             // Same check aiovantage uses: GetSysInfo only answers with <SysInfo> when no login is needed.
-            val resp = request("<IIntrospection><GetSysInfo><call></call></GetSysInfo></IIntrospection>\n", "</IIntrospection>")
+            val resp = try {
+                request(sysInfo, "</IIntrospection>")
+            } catch (e: ClosedByControllerException) {
+                // aiovantage notes that unauthorized requests can make the controller hang up.
+                throw LoginException("This controller requires a username and password")
+            }
             if (!resp.contains("<SysInfo", ignoreCase = true)) {
                 reset()
                 throw LoginException("This controller requires a username and password")
+            }
+            peers = parsePeers(resp)
+        } else if (askSysInfo) {
+            // Only to find other controllers; optional, and asked once per client.
+            askSysInfo = false
+            try {
+                peers = parsePeers(request(sysInfo, "</IIntrospection>"))
+            } catch (e: Exception) {
+                peers = emptyList()
+                if (socket == null) ensureConnected() // the failed request dropped the connection: log in again
             }
         }
     }
@@ -237,22 +264,34 @@ class ConfigClient(
         }
     }
 
-    private fun rpc(body: String): String {
-        val resp = request("<IConfiguration>$body</IConfiguration>\n", "</IConfiguration>")
+    /** [master] addresses another controller of a multi-controller system; null = the connected one. */
+    private fun rpc(body: String, master: Int? = null): String {
+        val prefix = master?.let { "<?Master $it?>" }.orEmpty()
+        val resp = request("$prefix<IConfiguration>$body</IConfiguration>\n", "</IConfiguration>")
         if (!resp.contains("<return", ignoreCase = true)) {
             throw VantageException("Controller rejected the configuration request")
         }
         return resp
     }
 
-    /** Fetch every object of the given types (OpenFilter / GetFilterResults / CloseFilter). */
+    /**
+     * Fetch every object of the given types (OpenFilter / GetFilterResults / CloseFilter), from the
+     * connected controller and then from each other controller in the system. Objects shared between
+     * controllers come back from each; the first copy is kept.
+     */
     suspend fun fetchObjects(types: List<String>): List<VObject> = withContext(Dispatchers.IO) {
         ensureConnected()
+        val out = LinkedHashMap<Int, VObject>()
+        for (master in listOf<Int?>(null) + peers) fetchFrom(types, master, out)
+        out.values.toList()
+    }
+
+    private fun fetchFrom(types: List<String>, master: Int?, out: MutableMap<Int, VObject>) {
+        ensureConnected()
         val typeXml = types.joinToString("") { "<ObjectType>${xmlEscape(it)}</ObjectType>" }
-        val openResp = rpc("<OpenFilter><call><Objects>$typeXml</Objects></call></OpenFilter>")
+        val openResp = rpc("<OpenFilter><call><Objects>$typeXml</Objects></call></OpenFilter>", master)
         val handle = Regex("<return>\\s*(\\d+)\\s*</return>").find(openResp)?.groupValues?.get(1)
             ?: throw VantageException("Controller did not open an object filter")
-        val out = LinkedHashMap<Int, VObject>()
         try {
             var pages = 0
             while (true) {
@@ -260,15 +299,15 @@ class ConfigClient(
                 val resp = rpc(
                     "<GetFilterResults><call><hFilter>$handle</hFilter><Count>50</Count>" +
                         "<WholeObject>true</WholeObject></call></GetFilterResults>",
+                    master,
                 )
                 val batch = parseObjects(resp)
                 if (batch.isEmpty()) break
-                batch.forEach { out[it.vid] = it }
+                batch.forEach { out.putIfAbsent(it.vid, it) }
             }
         } finally {
-            if (socket != null) runCatching { rpc("<CloseFilter><call>$handle</call></CloseFilter>") }
+            if (socket != null) runCatching { rpc("<CloseFilter><call>$handle</call></CloseFilter>", master) }
         }
-        out.values.toList()
     }
 
     /** Closes for good. Safe to call from any thread; unblocks a pending read. */
@@ -287,6 +326,14 @@ class ConfigClient(
     }
 
     companion object {
+        /** `<Peers><App>2</App><Boot>3</Boot></Peers>` -> [2]: only peers running the application answer. */
+        internal fun parsePeers(sysInfo: String): List<Int> {
+            val block = Regex("<Peers>(.*?)</Peers>", RegexOption.DOT_MATCHES_ALL).find(sysInfo)?.groupValues?.get(1)
+                ?: return emptyList()
+            return Regex("<App>\\s*(\\d+)\\s*</App>").findAll(block).mapNotNull { it.groupValues[1].toIntOrNull() }
+                .distinct().toList()
+        }
+
         private val OBJECT_RE = Regex("<Object\\b[^>]*>.*?</Object>", RegexOption.DOT_MATCHES_ALL)
         private val saxFactory: SAXParserFactory = SAXParserFactory.newInstance()
 
@@ -357,6 +404,12 @@ class CommandClient(
     private var readerJob: Job? = null
     private val mutex = Mutex()
     @Volatile private var pending: Pair<String, CompletableDeferred<String>>? = null
+    /**
+     * Deadlines of commands that timed out and may still be answered. The controller answers in
+     * order, so a late R:ERROR (which doesn't say what it answers) belongs to one of these, not to
+     * the command now waiting. A normal reply to the waiting command means the late ones were lost.
+     */
+    private val orphans = ArrayDeque<Long>()
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val events: SharedFlow<String> = _events
@@ -385,7 +438,9 @@ class CommandClient(
                     if (line.isEmpty()) continue
                     if (line.startsWith("R:")) {
                         val p = pending
-                        if (p != null && responseMatches(line, p.first) && p.second.complete(line)) continue
+                        val matches = p != null && responseMatches(line, p.first)
+                        if (takenByOrphan(line, matches)) { _events.tryEmit(line); continue }
+                        if (matches && p!!.second.complete(line)) continue
                     }
                     _events.tryEmit(line)
                 }
@@ -406,6 +461,17 @@ class CommandClient(
             // Same check aiovantage uses: VERSION fails with code 21 when a login is required.
             val r = send("VERSION")
             if (commandErrorCode(r) == 21) throw LoginException("This controller requires a username and password")
+        }
+    }
+
+    /** True if [line] is a late reply to a timed-out command (see [orphans]). */
+    private fun takenByOrphan(line: String, matchesPending: Boolean): Boolean = synchronized(orphans) {
+        val now = System.currentTimeMillis()
+        while (orphans.isNotEmpty() && orphans.first() < now) orphans.removeFirst()
+        if (orphans.isEmpty()) return false
+        when {
+            line.startsWith("R:ERROR") || !matchesPending -> { orphans.removeFirst(); true }
+            else -> { orphans.clear(); false } // the waiting command's own reply: earlier ones were lost
         }
     }
 
@@ -452,7 +518,10 @@ class CommandClient(
                 if (disconnected.isCompleted) throw VantageException("Not connected")
                 write(line)
                 withTimeoutOrNull(timeoutMs) { d.await() }
-                    ?: throw VantageException("No reply to ${line.substringBefore(' ')}")
+                    ?: run {
+                        synchronized(orphans) { orphans.addLast(System.currentTimeMillis() + ORPHAN_MS) }
+                        throw VantageException("No reply to ${line.substringBefore(' ')}")
+                    }
             } finally {
                 if (pending?.second === d) pending = null
             }
@@ -473,6 +542,8 @@ class CommandClient(
 
     companion object {
         private val NL = "\n".toByteArray()
+        /** How long a late reply to a timed-out command is still expected. */
+        private const val ORPHAN_MS = 10_000L
         /** Legacy replies some older firmware sends instead of R:INVOKE, keyed by method. */
         private val LEGACY_REPLIES = mapOf(
             "Load.GetLevel" to "GETLOAD",

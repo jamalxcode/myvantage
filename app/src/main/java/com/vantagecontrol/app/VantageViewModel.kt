@@ -124,15 +124,21 @@ fun normalizeHost(input: String): String {
 }
 
 class VantageViewModel(app: Application) : AndroidViewModel(app) {
-    private val store = SettingsStore(app)
+    /** Opened off the main thread (Keystore and decryption can be slow on some phones); see init. */
+    @Volatile private var storeOrNull: SettingsStore? = null
+    private val store: SettingsStore get() = checkNotNull(storeOrNull) { "Settings not loaded yet" }
 
-    private val _settings = MutableStateFlow(store.load())
+    /** False until saved settings and the device cache are loaded. */
+    private val _ready = MutableStateFlow(false)
+    val ready: StateFlow<Boolean> = _ready
+
+    private val _settings = MutableStateFlow<SavedSettings?>(null)
     val settings: StateFlow<SavedSettings?> = _settings
 
     private val _state = MutableStateFlow<ConnState>(ConnState.Idle)
     val state: StateFlow<ConnState> = _state
 
-    private val _devices = MutableStateFlow(_settings.value?.let { store.loadDevices(it.host) } ?: emptyMap())
+    private val _devices = MutableStateFlow<Map<Int, Device>>(emptyMap())
     val devices: StateFlow<Map<Int, Device>> = _devices
 
     private val _log = MutableStateFlow<List<String>>(emptyList())
@@ -150,6 +156,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
      * (GETTHERMTEMP, THERMOP, ...) worked; those go straight to the classic command next time.
      */
     private val useClassic: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    /** Bumped on each local thermostat change, so a read that started before it doesn't overwrite it. */
+    private val climateEpoch = java.util.concurrent.ConcurrentHashMap<Int, Int>()
     private var session: Job? = null
     private var inForeground = false
     /** Wakes the reconnect backoff early (network came back, user tapped retry). */
@@ -161,14 +169,37 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
+    /** The default network the phone is on, as last reported. */
+    @Volatile private var network: Network? = null
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { kick.trySend(Unit) }
-        // The LAN is gone; drop the socket now instead of waiting for the read timeout.
-        override fun onLost(network: Network) { cmd?.close() }
+        override fun onAvailable(n: Network) {
+            val previous = network
+            network = n
+            // The default network changed (e.g. Wi-Fi to mobile data, often without an onLost first):
+            // the socket is on the old network, so reconnect now rather than at the read timeout.
+            if (previous != null && previous != n) cmd?.close()
+            kick.trySend(Unit)
+        }
+        override fun onLost(n: Network) {
+            // Only the network we're on matters; drop the socket now instead of waiting for the read timeout.
+            if (n == network) { network = null; cmd?.close() }
+        }
     }
 
     init {
-        if (!store.persistent) notify("Secure storage unavailable: settings won't be kept after the app closes")
+        viewModelScope.launch {
+            val (st, saved, cached) = withContext(Dispatchers.IO) {
+                val st = SettingsStore(app)
+                val saved = st.load()
+                Triple(st, saved, saved?.let { st.loadDevices(it.host) } ?: emptyMap())
+            }
+            storeOrNull = st
+            _settings.value = saved
+            _devices.value = cached
+            _ready.value = true
+            if (!st.persistent) notify("Secure storage unavailable: settings won't be kept after the app closes")
+            connect()
+        }
         // Sessions run only while the app is visible: no battery drain or stale sockets in the background.
         ProcessLifecycleOwner.get().lifecycle.addObserver(lifecycleObserver)
         runCatching { connectivity?.registerDefaultNetworkCallback(networkCallback) }
@@ -180,6 +211,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     private fun appendLog(line: String) = _log.update { (it + line).takeLast(500) }
 
     fun save(s: SavedSettings) {
+        if (storeOrNull == null) return
         val clean = s.copy(host = normalizeHost(s.host), username = s.username.trim())
         if (clean.host.isEmpty()) { notify("Enter the controller's IP address"); return }
         val hostChanged = clean.host != _settings.value?.host
@@ -192,7 +224,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     /** Starts a session if none is running. [force] restarts it (e.g. the user tapped retry). */
     fun connect(force: Boolean = false) {
         val s = _settings.value ?: return
-        if (!inForeground) return
+        if (!inForeground || storeOrNull == null) return
         if (!force && session?.isActive == true) { kick.trySend(Unit); return }
         session?.cancel()
         cmd?.close()
@@ -251,15 +283,9 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         // so a settings change or backgrounding stops the old session immediately.
         val closer = launch { try { awaitCancellation() } finally { cfg.close(); client?.close() } }
         try {
-            _state.value = ConnState.Connecting("Reading configuration…")
-            val objects = loadConfig(cfg, s.host)
-            cfg.close()
-            // Keep levels we already know so the UI doesn't flicker back to "—".
-            val known = _devices.value
-            _devices.value = objects.mapValues { (vid, d) -> d.copy(level = known[vid]?.level, climate = known[vid]?.climate) }
-            appendLog("Loaded ${objects.size} objects")
-
-            _state.value = ConnState.Connecting("Connecting to host commands…")
+            // Host commands first: with a saved device list the controls work as soon as we're logged
+            // in, and the configuration is refreshed in the background. Without one, wait for it.
+            _state.value = ConnState.Connecting("Logging in…")
             val c = CommandClient(s, this)
             client = c
             launch { c.events.collect { handleEvent(it) } }
@@ -270,14 +296,51 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 val r = c.send("STATUS $cat")
                 if (r.startsWith("R:ERROR")) appendLog("! STATUS $cat: ${describeCommandError(r)}")
             }
-            _state.value = ConnState.Connected
-            onConnected()
-            launch { readInitialLevels(c, objects.values) }
-            val thermostats = objects.values.filter { it.kind == Kind.CLIMATE }
+
+            /** Loads the configuration; returns the devices that weren't in the list before. */
+            suspend fun refreshConfig(): List<Device> {
+                val objects = loadConfig(cfg, s.host)
+                cfg.close()
+                // Keep levels we already know so the UI doesn't flicker back to "—".
+                val known = _devices.value
+                _devices.value = objects.mapValues { (vid, d) -> d.copy(level = known[vid]?.level, climate = known[vid]?.climate) }
+                appendLog("Loaded ${objects.size} objects")
+                return objects.values.filter { it.vid !in known }
+            }
+
+            val cached = _devices.value.values.toList()
+            if (cached.isEmpty()) {
+                _state.value = ConnState.Connecting("Reading configuration…")
+                val all = refreshConfig()
+                _state.value = ConnState.Connected
+                onConnected()
+                launch { readInitialLevels(c, all) }
+            } else {
+                _state.value = ConnState.Connected
+                onConnected()
+                launch {
+                    readInitialLevels(c, cached)
+                }
+                launch {
+                    val added = try {
+                        refreshConfig()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        // Controls keep working with the saved list; the next connection tries again.
+                        Log.w(TAG, "Configuration refresh failed", e)
+                        appendLog("! Couldn't refresh the configuration: ${e.message}")
+                        notify("Couldn't refresh the device list; showing saved devices")
+                        emptyList()
+                    }
+                    if (added.isNotEmpty()) readInitialLevels(c, added)
+                }
+            }
             // Heating/cooling status has no status event, so thermostats are also re-read periodically.
-            if (thermostats.isNotEmpty()) launch {
+            // The list is taken each round, so thermostats found by the background refresh are included.
+            launch {
                 while (true) {
-                    for (t in thermostats) if (c.isOpen) readClimate(c, t.vid)
+                    for (t in _devices.value.values.filter { it.kind == Kind.CLIMATE }) if (c.isOpen) readClimate(c, t.vid)
                     delay(30_000)
                 }
             }
@@ -334,8 +397,9 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             else objs.forEach { result[it.vid] = build(it) }
         }
         addCategory(Kind.LIGHT, fetch(LOAD_TYPES)) {
-            val lt = it.fields["LoadType"].orEmpty()
-            val relay = lt.contains("Relay", true) || lt.contains("Motor", true)
+            // aiovantage's Load.is_relay list, plus motors: both are on/off only.
+            val lt = it.fields["LoadType"].orEmpty().trim()
+            val relay = lt in RELAY_LOAD_TYPES || lt == "Motor"
             Device(it.vid, it.name, areaOf(it), Kind.LIGHT, it.type, relay)
         }
         addCategory(Kind.BLIND, fetch(BLIND_TYPES)) { Device(it.vid, it.name, areaOf(it), Kind.BLIND, it.type) }
@@ -405,6 +469,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
      * controller stops answering, the rest is skipped so the command channel isn't held up.
      */
     private suspend fun readClimate(c: CommandClient, vid: Int) {
+        val epoch = climateEpoch[vid]
         var silent = false
         /** null = refused/unknown; throws nothing. Sets [silent] on a timeout. */
         suspend fun ask(cmd: String, parse: (String) -> String?): String? {
@@ -433,6 +498,9 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         val mode = parseEnum(get("GetOperationMode", "GETTHERMOP $vid"), MODE_NAMES)
         val fan = parseFan(get("GetFanMode", "GETTHERMFAN $vid"))
         val status = parseEnum(get("GetStatus", null), STATUS_NAMES)
+        // The user changed something while we were reading: these values may predate it. The
+        // read-back that follows every change brings the real values shortly.
+        if (climateEpoch[vid] != epoch) return
         updateClimate(vid) {
             it.copy(
                 indoor = indoor ?: it.indoor, heat = heat ?: it.heat, cool = cool ?: it.cool,
@@ -566,6 +634,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         val before = _devices.value[vid]?.climate ?: Climate()
         val after = change(before)
         val client = liveClient() ?: return
+        climateEpoch.merge(vid, 1, Int::plus)
         updateClimate(vid) { change(it) }
         val undo = { updateClimate(vid) { if (it == after) before else it } }
         viewModelScope.launch {
@@ -615,6 +684,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val TAG = "VantageVM"
         /** Set point range, as in the Home Assistant integration. */
+        val RELAY_LOAD_TYPES = setOf("High Voltage Relay", "Low Voltage Relay", "[MDR8RW101]")
         const val MIN_TEMP = 5f
         const val MAX_TEMP = 40f
     }

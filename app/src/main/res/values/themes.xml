@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Only the window before Compose draws; matches the light/dark Compose theme so launch doesn't flash. -->
+    <style name="Theme.MyVantage" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>

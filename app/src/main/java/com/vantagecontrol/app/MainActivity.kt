@@ -52,16 +52,23 @@ private enum class Tab(val label: String) { Lights("Lights"), Blinds("Blinds"), 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun App(vm: VantageViewModel = viewModel()) {
+    val ready by vm.ready.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val state by vm.state.collectAsStateWithLifecycle()
     val devices by vm.devices.collectAsStateWithLifecycle()
-    var showSettings by rememberSaveable { mutableStateOf(settings == null) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var tab by rememberSaveable { mutableStateOf(Tab.Lights) }
     var query by rememberSaveable { mutableStateOf("") }
     val snackbar = remember { SnackbarHostState() }
     val connected = state == ConnState.Connected
 
     LaunchedEffect(Unit) { vm.messages.collect { snackbar.showSnackbar(it, withDismissAction = true) } }
+
+    // Saved settings load off the main thread; this takes a moment only on the first frame.
+    if (!ready) {
+        Surface(Modifier.fillMaxSize()) {}
+        return
+    }
 
     if (showSettings || settings == null) {
         if (settings != null) BackHandler { showSettings = false }
@@ -280,7 +287,10 @@ private fun ClimateCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
 @Composable
 private fun SetPointRow(label: String, value: Float?, enabled: Boolean, onSet: (Float) -> Unit) {
     var pending by remember { mutableStateOf<Float?>(null) }
-    LaunchedEffect(pending) { pending?.let { delay(700); onSet(it); pending = null } }
+    val latestOnSet by rememberUpdatedState(onSet)
+    LaunchedEffect(pending) { pending?.let { delay(700); latestOnSet(it); pending = null } }
+    // Leaving the screen (other tab, scrolled away, rotation) mid-wait must not lose the change.
+    DisposableEffect(Unit) { onDispose { pending?.let { latestOnSet(it) } } }
     val shown = pending ?: value
     fun step(by: Float) {
         val base = shown ?: return

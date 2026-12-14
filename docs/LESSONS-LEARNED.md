@@ -31,29 +31,33 @@
 13. **Don't read a change back instantly.** Give the device a moment, or the old value briefly reappears.
 14. **Keep all known state across reconnects,** not just some of it. Thermostat values were dropped while light levels were kept.
 
+15. **Look beyond the code.** The app icon, the app name in the launcher and the launch screen were all overlooked until a review deliberately looked at what a user sees *before* the first screen.
+16. **Check whether the reference handles larger systems.** aiovantage queries every controller in a multi-controller system; we only asked the one we were connected to.
+17. **A slow test is a clue.** One unit test took 30 s because its fake server never answered a new request; the fake needed fixing, not the timeout.
+
 ## Testing
 
-15. **Prove a test catches the bug.** Remove the fix and watch the test fail before trusting it.
+18. **Prove a test catches the bug.** Remove the fix and watch the test fail before trusting it.
 
-16. **A fake controller pays for itself many times over.**
+19. **A fake controller pays for itself many times over.**
     - [`tools/fake_vantage.py`](../tools/fake_vantage.py) let us test the whole app in an emulator: login failures, paging, dropped links, reconnects, TLS, missing `ECHO` and thermostats.
     - Add each new device type to it *before* writing the app code, with replies modelled on aiovantage's comments.
-17. **Unit-test the protocol over real sockets.** The JVM tests use a scripted server, which catches framing, timeout and ordering bugs that mocks would hide.
-18. **Have a reviewer read the code without seeing your conclusions.** The independent review found real bugs that two passes by the author had missed.
-19. **A simulator is not the device.** Lights, shutters and curtains were confirmed only when the owner tried the real controller, and that test immediately showed the next gap (HVAC). Ship early, and ask for a Console-tab screenshot whenever something misbehaves.
+20. **Unit-test the protocol over real sockets.** The JVM tests use a scripted server, which catches framing, timeout and ordering bugs that mocks would hide.
+21. **Have a reviewer read the code without seeing your conclusions.** The independent review found real bugs that two passes by the author had missed.
+22. **A simulator is not the device.** Lights, shutters and curtains were confirmed only when the owner tried the real controller, and that test immediately showed the next gap (HVAC). Ship early, and ask for a Console-tab screenshot whenever something misbehaves.
 
 ## Process and tooling
 
-20. **Plan CI around flaky infrastructure.**
+23. **Plan CI around flaky infrastructure.**
     - The `android-actions/setup-android` step broke on an obsolete SDK package, so we use the runner's preinstalled SDK instead.
     - Maven Central sometimes rate-limits (HTTP 429), so re-run before debugging.
     - Bump GitHub Actions versions when deprecation warnings appear.
-21. **Make releases idempotent and safe.**
+24. **Make releases idempotent and safe.**
     - Release only from `main`.
     - Fail if the signing secrets are missing; never publish a debug-signed APK as "latest".
     - Let a re-run re-upload its assets.
-22. **Never put personal details in commands or URLs.** Commit with git's configured identity instead of passing an email on the command line.
-23. **UI automation:** on-screen keyboards hide buttons. Press Back to close the keyboard first, then tap by coordinates when the accessibility dump can't see an element.
+25. **Never put personal details in commands or URLs.** Commit with git's configured identity instead of passing an email on the command line.
+26. **UI automation:** on-screen keyboards hide buttons. Press Back to close the keyboard first, then tap by coordinates when the accessibility dump can't see an element.
 
 ## Next time / ideas
 

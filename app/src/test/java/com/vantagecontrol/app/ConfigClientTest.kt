@@ -18,6 +18,9 @@ class ConfigClientTest {
         </return></GetFilterResults></IConfiguration>
     """.trimIndent() + "\n"
 
+    private fun sysInfo(peers: String) = "<IIntrospection><GetSysInfo><return><SysInfo><MasterNumber>1</MasterNumber>" +
+        "<SerialNumber>5607848</SerialNumber><Peers>$peers</Peers></SysInfo></return></GetSysInfo></IIntrospection>\n"
+
     private val getFilterLines = java.util.Collections.synchronizedList(mutableListOf<String>())
 
     /** Answers like a real controller: login, one page of objects, then an empty page. */
@@ -28,6 +31,7 @@ class ConfigClientTest {
             when {
                 line.startsWith("<ILogin>") ->
                     c.send("<ILogin><Login><return>$loginOk</return></Login></ILogin>\n")
+                line.contains("<GetSysInfo>") -> c.send(sysInfo(""))
                 line.contains("<OpenFilter>") ->
                     c.send("<IConfiguration><OpenFilter><return>7</return></OpenFilter></IConfiguration>\n")
                 line.contains("<GetFilterResults>") -> {
@@ -131,7 +135,10 @@ class ConfigClientTest {
         FakeController { c ->
             loginLine = c.readLine() ?: ""
             c.send("<ILogin><Login><return>true</return></Login></ILogin>\n")
-            while (c.readLine() != null) c.send("<IConfiguration><OpenFilter><return>0</return></OpenFilter></IConfiguration>\n")
+            while (true) {
+                val line = c.readLine() ?: break
+                c.send(if (line.contains("<GetSysInfo>")) sysInfo("") else "<IConfiguration><OpenFilter><return>0</return></OpenFilter></IConfiguration>\n")
+            }
         }.use { fake ->
             runCatching { ConfigClient(settings(fake.port, pass = "a<b>&\"c")).use { it.fetchObjects(listOf("Load")) } }
             assertTrue(loginLine, loginLine.contains("<Password>a&lt;b&gt;&amp;&quot;c</Password>"))
@@ -185,6 +192,80 @@ class ConfigClientTest {
             val cfg = ConfigClient(settings(fake.port))
             cfg.close()
             try { cfg.fetchObjects(listOf("Load")); fail("expected VantageException") } catch (e: VantageException) { }
+        }
+    }
+
+    @Test fun peersAreParsed() {
+        assertEquals(listOf(2, 4), ConfigClient.parsePeers(sysInfo("<App>2</App><Boot>3</Boot><App>4</App>")))
+        assertEquals(emptyList<Int>(), ConfigClient.parsePeers(sysInfo("")))
+        assertEquals(emptyList<Int>(), ConfigClient.parsePeers("<SysInfo><MasterNumber>1</MasterNumber></SysInfo>"))
+    }
+
+    @Test fun objectsAreFetchedFromEveryControllerWithoutDuplicates() = runBlocking {
+        val sent = java.util.Collections.synchronizedList(mutableListOf<String>())
+        FakeController { c ->
+            val pages = mutableMapOf<String, Int>()
+            while (true) {
+                val line = c.readLine() ?: break
+                sent += line
+                val master = Regex("^<\\?Master (\\d+)\\?>").find(line)?.groupValues?.get(1) ?: "1"
+                // A controller names itself at the top of its reply (aiovantage #369).
+                val head = if (master == "1") "" else "<?Master $master?>\n"
+                when {
+                    line.startsWith("<ILogin>") -> c.send("<ILogin><Login><return>true</return></Login></ILogin>\n")
+                    line.contains("<GetSysInfo>") -> c.send(sysInfo("<App>2</App><Boot>3</Boot>"))
+                    line.contains("<OpenFilter>") -> c.send("$head<IConfiguration><OpenFilter><return>$master</return></OpenFilter></IConfiguration>\n")
+                    line.contains("<GetFilterResults>") -> {
+                        val n = pages.merge(master, 1, Int::plus)!!
+                        val vids = if (n > 1) emptyList() else if (master == "1") listOf(10, 11) else listOf(11, 20)
+                        val objs = vids.joinToString("") { """<Object VID="$it"><Load VID="$it"><Name>L$it m$master</Name></Load></Object>""" }
+                        c.send("$head<IConfiguration><GetFilterResults><return>$objs</return></GetFilterResults></IConfiguration>\n")
+                    }
+                    line.contains("<CloseFilter>") -> c.send("$head<IConfiguration><CloseFilter><return>true</return></CloseFilter></IConfiguration>\n")
+                }
+            }
+        }.use { fake ->
+            ConfigClient(settings(fake.port)).use { cfg ->
+                val objs = cfg.fetchObjects(listOf("Load"))
+                assertEquals(listOf(10, 11, 20), objs.map { it.vid })
+                assertEquals("L11 m1", objs[1].name) // shared object: first copy kept
+                assertEquals(listOf(2), cfg.peers) // master 3 is still in its bootloader
+                assertTrue(sent.any { it.startsWith("<?Master 2?><IConfiguration><OpenFilter>") })
+                assertTrue(sent.none { it.startsWith("<?Master 3?>") })
+            }
+        }
+    }
+
+    @Test fun sysInfoHangUpIsLoginRequiredWithoutCredentials() = runBlocking {
+        FakeController { c -> c.readLine(); c.socket.close() }.use { fake ->
+            try {
+                ConfigClient(settings(fake.port, user = "", pass = "")).use { it.fetchObjects(listOf("Load")) }
+                fail("expected LoginException")
+            } catch (e: LoginException) { /* ok */ }
+        }
+    }
+
+    @Test fun sysInfoHangUpAfterLoginIsNotFatal() = runBlocking {
+        val connections = java.util.concurrent.atomic.AtomicInteger()
+        FakeController { c ->
+            val first = connections.incrementAndGet() == 1
+            var pages = 0
+            while (true) {
+                val line = c.readLine() ?: break
+                when {
+                    line.startsWith("<ILogin>") -> c.send("<ILogin><Login><return>true</return></Login></ILogin>\n")
+                    line.contains("<GetSysInfo>") -> if (first) { c.socket.close(); break }
+                    line.contains("<OpenFilter>") -> c.send("<IConfiguration><OpenFilter><return>7</return></OpenFilter></IConfiguration>\n")
+                    line.contains("<GetFilterResults>") ->
+                        c.send(if (pages++ == 0) page1 else "<IConfiguration><GetFilterResults><return></return></GetFilterResults></IConfiguration>\n")
+                    line.contains("<CloseFilter>") -> c.send("<IConfiguration><CloseFilter><return>true</return></CloseFilter></IConfiguration>\n")
+                }
+            }
+        }.use { fake ->
+            ConfigClient(settings(fake.port)).use { cfg ->
+                assertEquals(listOf(10, 11), cfg.fetchObjects(listOf("Load")).map { it.vid })
+                assertEquals(2, connections.get()) // reconnected and logged in again, without asking again
+            }
         }
     }
 }
