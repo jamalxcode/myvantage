@@ -16,11 +16,20 @@ adb install -r VantageControl.apk
 
 Needs Android 8.0 (API 26) or newer.
 
+### Status
+
+| | |
+|---|---|
+| Latest app code | **v1.0.10** (later releases are documentation-only rebuilds of the same code) |
+| Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
+| Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller |
+| Automated tests | 37, run by CI before every release |
+
 <img src="docs/climate-tab.png" alt="Climate tab" width="280" align="right">
 
 ## Features
 
-- **Lights**: on/off switch and a brightness slider for dimmers; on/off only for relays. Light groups get On/Off buttons.
+- **Lights**: on/off switch and a brightness slider for dimmers; on/off only for relays and motors. Light groups get On/Off buttons.
 - **Blinds**: open / stop / close, with position shown when the controller reports it.
 - **Climate**: Vantage thermostats (e.g. the CC-STAT wall thermostat) and HVAC zones. Shows the room temperature and whether it's heating or cooling, and lets you change the mode (Off / Cool / Heat / Auto), the heat and cool set points (0.5° steps) and the fan (Auto / On).
 - **Scenes**: run any Vantage *Task* with one tap.
@@ -68,7 +77,7 @@ Object types fetched (same lists as aiovantage):
 | Purpose | Command | Reply / event |
 |---|---|---|
 | Log in | `LOGIN "user" "pass"` | `R:LOGIN …` or `R:ERROR…` |
-| Subscribe | `STATUS LOAD`, `STATUS BLIND` | `S:LOAD <vid> <level>`, `S:BLIND <vid> <pos>` |
+| Subscribe | `STATUS LOAD`, `STATUS BLIND` (and the thermostat statuses below) | `S:LOAD <vid> <level>`, `S:BLIND <vid> <pos>` |
 | Read a level | `GETLOAD <vid>`; `INVOKE <vid> Blind.GetPosition` | `R:GETLOAD <vid> <level>`; `R:INVOKE <vid> <pos> Blind.GetPosition` |
 | Set a light | `LOAD <vid> <0-100>` | |
 | Set a light group | `INVOKE <vid> Load.SetLevel <0-100>` | `R:INVOKE …`, or `R:LOAD <vid> …` on older firmware |
@@ -99,13 +108,14 @@ app/src/main/java/com/vantagecontrol/app/
 ├── VantageViewModel.kt  Session lifecycle, reconnect/backoff, device state, commands
 ├── SettingsStore.kt     Encrypted credentials (crash-safe) + saved device list
 ├── Discovery.kt         mDNS controller discovery (NsdManager)
-└── MainActivity.kt      Jetpack Compose UI (Material 3): Lights / Blinds / Scenes / Console + Settings
+└── MainActivity.kt      Jetpack Compose UI (Material 3): Lights / Blinds / Climate / Scenes / Console + Settings
 ```
 
 - **Kotlin + Jetpack Compose + coroutines**, a single activity, and one `AndroidViewModel`.
 - `CommandClient` runs a reader coroutine. Each `R:` reply is matched to the command waiting for it (commands go one at a time behind a mutex, with a 10 s timeout). Unsolicited `S:`/`EL:` lines go to a `SharedFlow` that updates device state.
-- Session loop: pick TLS or plain, fetch the config, connect host commands, subscribe, read initial levels (in the background), then keepalive. Any failure leads to a reconnect with exponential backoff. A bad login stops retrying and shows the error. Sessions run only while the app is in the foreground.
-- Slider changes are applied optimistically and then confirmed by `S:LOAD` events.
+- Session loop: pick TLS or plain, log in to host commands and subscribe to status. With a saved device list the app is usable at once and refreshes the config in the background; on first run it reads the config first. It then reads initial levels and thermostats, polls thermostats every 30 s and sends keepalives. Any failure leads to a reconnect with exponential backoff. A bad login stops retrying and shows the error. Sessions run only while the app is in the foreground.
+- Slider and thermostat changes are applied optimistically and then confirmed by `S:LOAD` events or a thermostat read-back; on error they are undone.
+- The full behaviour, with every timeout and limit, is in [docs/SPEC.md](docs/SPEC.md).
 
 ### Robustness
 
@@ -121,23 +131,28 @@ app/src/main/java/com/vantagecontrol/app/
 | One category fails to load (e.g. blinds) | The others still load; the failed category comes from the saved list. |
 | A command fails or is rejected (`R:ERROR:<code>`) | A message explains it, and an optimistic UI change is undone. |
 | A controller doesn't answer `GETLOAD`/`Blind.GetPosition` | Short timeouts; after 3 misses in a row the app stops asking. Controls keep working. |
+| Late reply to a timed-out command | Timed-out commands are remembered for 10 s, so their late replies and errors are never taken as the answer to the next command. |
+| Phone switches network (e.g. Wi-Fi to mobile data) | Reconnects at once on the new network. |
+| Controller refuses a thermostat `INVOKE` | Falls back to the classic thermostat commands and keeps using them for that thermostat. |
 | App goes to the background | Disconnects (no battery drain or stale sockets), and reconnects when you return. |
 | Encrypted storage can't be read (Keystore reset) | Resets it instead of crashing, so you re-enter the settings. |
 | A newline in a console command | Removed, so one typed command can't send several. |
 
 ### Tests
 
-`app/src/test` has unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
-- login success, failure and "required"
-- paging through objects, and malformed objects
+`app/src/test` has 37 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
+- login success, failure and "required" (including a controller that hangs up)
+- paging through objects, malformed objects, and systems with several controllers
 - dropped connections, silent controllers and timeouts
 - status events mixed in with replies
+- late replies and late errors after a timeout
 - error codes and command injection
+- thermostat value parsing (numbers or names, fixed-point temperatures)
 
 CI runs them before every release:
 
 ```bash
-./gradlew testDebugUnitTest
+./gradlew testReleaseUnitTest
 ```
 
 ### Known limitations / not yet tested
@@ -155,7 +170,7 @@ CI runs them before every release:
 - [docs/SPEC.md](docs/SPEC.md): the full specification. It covers scope, both controller protocols message by message, timeouts and limits, app behaviour, UI, data and security, tests, and the release process.
 - [docs/CONVERSATION.md](docs/CONVERSATION.md): how the app was built, request by request, with the decisions made along the way.
 - [docs/LESSONS-LEARNED.md](docs/LESSONS-LEARNED.md): what went wrong or surprised us, and what to do next time.
-- [tools/fake_vantage.py](tools/fake_vantage.py): a simulated controller for testing without the real one (see the lessons for how to use it).
+- [tools/fake_vantage.py](tools/fake_vantage.py): a simulated controller for testing without the real one with `--tls`, `--no-echo` and `--classic-thermo` modes (see the spec, §6.2).
 
 ## Building
 

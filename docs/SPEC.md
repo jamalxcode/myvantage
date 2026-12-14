@@ -1,6 +1,6 @@
 # MyVantage specification
 
-This is the reference for what the app does and how it does it. It describes **v1.0.10** and matches the code. Every number below (timeouts, intervals, limits) is the value the code uses.
+This is the reference for what the app does and how it does it. It describes the app code as of **v1.0.10** (later releases rebuild the same code with documentation changes only) and matches it. Every number below (timeouts, intervals, limits) is the value the code uses.
 
 The other docs cover different ground:
 - The [README](../README.md) is the overview.

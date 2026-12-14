@@ -58,6 +58,9 @@
     - Let a re-run re-upload its assets.
 25. **Never put personal details in commands or URLs.** Commit with git's configured identity instead of passing an email on the command line.
 26. **UI automation:** on-screen keyboards hide buttons. Press Back to close the keyboard first, then tap by coordinates when the accessibility dump can't see an element.
+27. **Write the spec from the code, then check it against the code.** Writing from memory produced three wrong error-code descriptions; a second pass against the source caught them.
+28. **Refresh every doc when one changes.** Adding the spec showed the README had drifted: its architecture list, session order and test command still described older versions.
+29. **A pasted image is not a file.** Images pasted into the chat can't be saved into the repo. Anything that must ship (an icon, a screenshot) has to be given as a file on disk.
 
 ## Next time / ideas
 

@@ -143,3 +143,12 @@ The owner asked for a personal photo as the app icon and agreed to it being publ
 - the release process.
 
 Every value in it was taken from the code, then checked against it. That check caught three wrong error-code descriptions in the first draft. The README links to it alongside this log and the lessons learned.
+
+## 11. "Update and refresh the README, specs, conversation and design docs"
+
+All the docs were re-read against the current code and each other:
+- **README:** added a Status table (latest code, what's confirmed on the real controller, test count). Brought the design section up to date: the Climate tab in the architecture list, the current session order (commands first, config refreshed in the background), optimistic thermostat changes, and three robustness rows (late replies, network switches, the thermostat fallback). The tests section now lists all 37 tests' coverage and the command CI actually runs.
+- **SPEC:** notes that releases after v1.0.10 are documentation-only.
+- **Lessons learned:** three new lessons (27–29) about keeping docs in step with the code, and about pasted images.
+
+(A screenshot from a different app was sent by mistake during this step and set aside.)
