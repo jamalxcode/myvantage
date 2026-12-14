@@ -2,6 +2,7 @@ package com.vantagecontrol.app
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -9,21 +10,30 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,18 +55,24 @@ fun App(vm: VantageViewModel = viewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val state by vm.state.collectAsStateWithLifecycle()
     val devices by vm.devices.collectAsStateWithLifecycle()
-    var showSettings by remember { mutableStateOf(settings == null) }
+    var showSettings by rememberSaveable { mutableStateOf(settings == null) }
     var tab by rememberSaveable { mutableStateOf(Tab.Lights) }
     var query by rememberSaveable { mutableStateOf("") }
+    val snackbar = remember { SnackbarHostState() }
+    val connected = state == ConnState.Connected
 
-    if (showSettings) {
-        SettingsScreen(settings, onCancel = if (settings != null) ({ showSettings = false }) else null) {
+    LaunchedEffect(Unit) { vm.messages.collect { snackbar.showSnackbar(it, withDismissAction = true) } }
+
+    if (showSettings || settings == null) {
+        if (settings != null) BackHandler { showSettings = false }
+        SettingsScreen(settings, snackbar, onCancel = if (settings != null) ({ showSettings = false }) else null) {
             vm.save(it); showSettings = false
         }
         return
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = {
@@ -64,19 +80,18 @@ fun App(vm: VantageViewModel = viewModel()) {
                         Text("Vantage")
                         Text(
                             when (val s = state) {
-                                ConnState.Idle -> "Idle"
+                                ConnState.Idle -> "Paused"
                                 is ConnState.Connecting -> s.step
                                 ConnState.Connected -> "Connected · ${settings?.host}"
-                                is ConnState.Error -> "Error: ${s.message}"
+                                is ConnState.Error -> if (s.retrying) "Offline · retrying" else "Offline"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (state is ConnState.Error) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 },
                 actions = {
-                    IconButton(onClick = { vm.connect() }) { Icon(Icons.Default.Refresh, "Reconnect") }
+                    IconButton(onClick = { vm.connect(force = true) }) { Icon(Icons.Default.Refresh, "Reconnect") }
                     IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "Settings") }
                 },
             )
@@ -103,35 +118,49 @@ fun App(vm: VantageViewModel = viewModel()) {
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             if (state is ConnState.Connecting) LinearProgressIndicator(Modifier.fillMaxWidth())
+            (state as? ConnState.Error)?.let { ErrorBanner(it, onRetry = { vm.connect(force = true) }, onSettings = { showSettings = true }) }
             if (tab == Tab.Console) {
-                ConsoleScreen(vm)
+                ConsoleScreen(vm, connected)
             } else {
                 OutlinedTextField(
                     query, { query = it }, Modifier.fillMaxWidth().padding(12.dp, 8.dp),
                     placeholder = { Text("Search name or area") }, singleLine = true,
                     leadingIcon = { Icon(Icons.Default.Search, null) },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Clear, "Clear") }
+                    },
                 )
                 val kind = when (tab) { Tab.Lights -> Kind.LIGHT; Tab.Blinds -> Kind.BLIND; else -> Kind.SCENE }
-                val list = devices.values.filter {
-                    it.kind == kind && (query.isBlank() || it.name.contains(query, true) || it.area.contains(query, true))
-                }.sortedWith(compareBy({ it.area }, { it.name }))
-                if (list.isEmpty()) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Nothing here yet", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                val list = remember(devices, kind, query) {
+                    devices.values.filter {
+                        it.kind == kind && (query.isBlank() || it.name.contains(query, true) || it.area.contains(query, true))
+                    }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, Device::area).thenBy(String.CASE_INSENSITIVE_ORDER, Device::name))
                 }
-                LazyColumn(contentPadding = PaddingValues(12.dp, 4.dp)) {
-                    list.groupBy { it.area }.forEach { (area, items) ->
-                        item(key = "h-$area") {
-                            Text(area, style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(top = 12.dp, bottom = 4.dp))
-                        }
-                        items(items, key = { it.vid }) { d ->
-                            when (d.kind) {
-                                Kind.LIGHT -> LightCard(d, vm)
-                                Kind.BLIND -> BlindCard(d, vm)
-                                Kind.SCENE -> SceneCard(d, vm)
+                if (list.isEmpty()) {
+                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            when {
+                                query.isNotBlank() -> "No matches"
+                                state is ConnState.Connecting -> "Loading…"
+                                else -> "Nothing here"
+                            },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    LazyColumn(contentPadding = PaddingValues(12.dp, 4.dp)) {
+                        list.groupBy { it.area }.forEach { (area, items) ->
+                            item(key = "h-$area") {
+                                Text(area, style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(top = 12.dp, bottom = 4.dp))
+                            }
+                            items(items, key = { it.vid }) { d ->
+                                when (d.kind) {
+                                    Kind.LIGHT -> LightCard(d, connected, vm)
+                                    Kind.BLIND -> BlindCard(d, connected, vm)
+                                    Kind.SCENE -> SceneCard(d, connected, vm)
+                                }
                             }
                         }
                     }
@@ -142,27 +171,48 @@ fun App(vm: VantageViewModel = viewModel()) {
 }
 
 @Composable
-private fun LightCard(d: Device, vm: VantageViewModel) {
+private fun ErrorBanner(e: ConnState.Error, onRetry: () -> Unit, onSettings: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Text(e.message, color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodyMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onRetry) { Text(if (e.retrying) "Retry now" else "Retry") }
+                TextButton(onClick = onSettings) { Text("Settings") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LightCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
     val level = d.level ?: 0f
-    var dragging by remember { mutableStateOf<Float?>(null) }
+    var dragging by remember(d.vid) { mutableStateOf<Float?>(null) }
+    val isLoad = d.type == "Load"
     ElevatedCard(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(d.name, style = MaterialTheme.typography.bodyLarge)
-                    Text(if (d.type != "Load") "Group" else if (d.level == null) "—" else "${(dragging ?: level).toInt()}%",
-                        style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        when {
+                            !isLoad -> "Group"
+                            d.level == null -> "—"
+                            else -> "${(dragging ?: level).toInt()}%"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                    )
                 }
-                if (d.type == "Load") {
-                    Switch(checked = level > 0f, onCheckedChange = { vm.setLoad(d.vid, if (it) 100f else 0f) })
+                if (isLoad) {
+                    Switch(checked = level > 0f, enabled = enabled,
+                        onCheckedChange = { vm.setLoad(d.vid, if (it) 100f else 0f) })
                 } else {
-                    TextButton(onClick = { vm.setLoad(d.vid, 0f) }) { Text("Off") }
-                    FilledTonalButton(onClick = { vm.setLoad(d.vid, 100f) }) { Text("On") }
+                    TextButton(enabled = enabled, onClick = { vm.setLoad(d.vid, 0f) }) { Text("Off") }
+                    FilledTonalButton(enabled = enabled, onClick = { vm.setLoad(d.vid, 100f) }) { Text("On") }
                 }
             }
-            if (!d.isRelay && d.type == "Load") {
+            if (!d.isRelay && isLoad) {
                 Slider(
-                    value = dragging ?: level, valueRange = 0f..100f,
+                    value = dragging ?: level, valueRange = 0f..100f, enabled = enabled,
                     onValueChange = { dragging = it },
                     onValueChangeFinished = { dragging?.let { vm.setLoad(d.vid, it) }; dragging = null },
                 )
@@ -172,78 +222,146 @@ private fun LightCard(d: Device, vm: VantageViewModel) {
 }
 
 @Composable
-private fun BlindCard(d: Device, vm: VantageViewModel) {
+private fun BlindCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
     ElevatedCard(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(d.name, style = MaterialTheme.typography.bodyLarge)
                 Text(d.level?.let { "${it.toInt()}% open" } ?: d.type, style = MaterialTheme.typography.labelSmall)
             }
-            IconButton(onClick = { vm.blind(d.vid, "OPEN") }) { Icon(Icons.Default.KeyboardArrowUp, "Open") }
-            IconButton(onClick = { vm.blind(d.vid, "STOP") }) { Icon(Icons.Default.Stop, "Stop") }
-            IconButton(onClick = { vm.blind(d.vid, "CLOSE") }) { Icon(Icons.Default.KeyboardArrowDown, "Close") }
+            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "OPEN") }) { Icon(Icons.Default.KeyboardArrowUp, "Open") }
+            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "STOP") }) { Icon(Icons.Default.Stop, "Stop") }
+            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "CLOSE") }) { Icon(Icons.Default.KeyboardArrowDown, "Close") }
         }
     }
 }
 
 @Composable
-private fun SceneCard(d: Device, vm: VantageViewModel) {
+private fun SceneCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
+    // Brief cool-down so a double tap doesn't run a scene twice.
+    var cooling by remember(d.vid) { mutableStateOf(false) }
+    LaunchedEffect(cooling) { if (cooling) { delay(1_000); cooling = false } }
     ElevatedCard(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(d.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-            FilledTonalButton(onClick = { vm.runScene(d.vid) }) { Text("Run") }
+            FilledTonalButton(enabled = enabled && !cooling, onClick = { cooling = true; vm.runScene(d.vid) }) { Text("Run") }
         }
     }
 }
 
 @Composable
-private fun ConsoleScreen(vm: VantageViewModel) {
+private fun ConsoleScreen(vm: VantageViewModel, enabled: Boolean) {
     val log by vm.log.collectAsStateWithLifecycle()
     var line by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
-    LaunchedEffect(log) { if (log.isNotEmpty()) listState.animateScrollToItem(log.size - 1) }
+    LaunchedEffect(log) { if (log.isNotEmpty()) listState.scrollToItem(log.size - 1) }
+    val submit = { if (line.isNotBlank()) { vm.raw(line); line = "" } }
     Column(Modifier.fillMaxSize().imePadding().padding(12.dp)) {
         LazyColumn(Modifier.weight(1f), state = listState) {
             items(log) { Text(it, fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(line, { line = it }, Modifier.weight(1f), singleLine = true,
-                placeholder = { Text("e.g. GETLOAD 123") })
-            IconButton(onClick = { vm.raw(line); line = "" }) { Icon(Icons.Default.Send, "Send") }
+                placeholder = { Text("e.g. GETLOAD 123") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { submit() }))
+            IconButton(enabled = enabled, onClick = submit) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
         }
     }
 }
 
 @Composable
 private fun SettingsScreen(
-    current: ConnectionSettings?,
+    current: SavedSettings?,
+    snackbar: SnackbarHostState,
     onCancel: (() -> Unit)?,
-    onSave: (ConnectionSettings) -> Unit,
+    onSave: (SavedSettings) -> Unit,
 ) {
-    var host by remember { mutableStateOf(current?.host ?: "") }
-    var user by remember { mutableStateOf(current?.username ?: "") }
-    var pass by remember { mutableStateOf(current?.password ?: "") }
-    var tls by remember { mutableStateOf(current?.useTls ?: true) }
-    Surface(Modifier.fillMaxSize()) {
-        Column(Modifier.systemBarsPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Controller", style = MaterialTheme.typography.headlineSmall)
-            Text("Your phone must be on the same network as the Vantage InFusion controller.",
-                style = MaterialTheme.typography.bodySmall)
-            OutlinedTextField(host, { host = it }, Modifier.fillMaxWidth(), label = { Text("IP address / hostname") },
-                singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
-            OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Username (if required)") }, singleLine = true)
-            OutlinedTextField(pass, { pass = it }, Modifier.fillMaxWidth(), label = { Text("Password") }, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Use TLS (ports 2010/3010)")
-                    Text("Off = plain ports 2001/3001", style = MaterialTheme.typography.labelSmall)
-                }
-                Switch(tls, { tls = it })
+    var host by rememberSaveable { mutableStateOf(current?.host ?: "") }
+    var user by rememberSaveable { mutableStateOf(current?.username ?: "") }
+    var pass by rememberSaveable { mutableStateOf(current?.password ?: "") }
+    var tls by rememberSaveable { mutableStateOf(current?.tlsMode ?: TlsMode.AUTO) }
+    var showPass by remember { mutableStateOf(false) }
+    var scanning by remember { mutableStateOf(false) }
+    val found = remember { mutableStateListOf<FoundController>() }
+    val ctx = LocalContext.current
+
+    val scope = rememberCoroutineScope()
+    val scan = {
+        scanning = true
+        found.clear()
+        scope.launch {
+            kotlinx.coroutines.withTimeoutOrNull(10_000) {
+                discoverControllers(ctx).collect { f -> if (found.none { it.host == f.host }) found += f }
             }
+            scanning = false
+            if (found.isEmpty()) snackbar.showSnackbar("No controllers found. Enter the IP address instead.")
+        }
+    }
+
+    Scaffold(snackbarHost = { SnackbarHost(snackbar) }) { pad ->
+        Column(
+            Modifier.padding(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("Controller", style = MaterialTheme.typography.headlineSmall)
+            Text("Your phone must be on the same network as the Vantage InFusion controller. " +
+                "A fixed IP (DHCP reservation) for the controller is recommended.",
+                style = MaterialTheme.typography.bodySmall)
+
+            OutlinedButton(onClick = { scan() }, enabled = !scanning) {
+                if (scanning) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Searching…")
+                } else {
+                    Icon(Icons.Default.Search, null); Spacer(Modifier.width(8.dp)); Text("Find controllers")
+                }
+            }
+            found.forEach { f ->
+                ListItem(
+                    headlineContent = { Text(f.name) },
+                    supportingContent = { Text("${f.host} · ${if (f.tls) "TLS" else "plain"}") },
+                    trailingContent = {
+                        TextButton(onClick = { host = f.host; tls = if (f.tls) TlsMode.ON else TlsMode.AUTO }) { Text("Use") }
+                    },
+                )
+            }
+
+            OutlinedTextField(host, { host = it }, Modifier.fillMaxWidth(), label = { Text("IP address / hostname") },
+                singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next))
+            OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Username (if required)") },
+                singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next))
+            OutlinedTextField(pass, { pass = it }, Modifier.fillMaxWidth(), label = { Text("Password") }, singleLine = true,
+                visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                trailingIcon = {
+                    IconButton(onClick = { showPass = !showPass }) {
+                        Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Show password")
+                    }
+                })
+            Text("A non-admin user needs Read State, Write State and Read Config permissions in Design Center.",
+                style = MaterialTheme.typography.labelSmall)
+
+            Text("Encryption", style = MaterialTheme.typography.titleSmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = host.isNotBlank(), onClick = { onSave(ConnectionSettings(host, user, pass, tls)) }) {
+                TlsMode.entries.forEach { m ->
+                    FilterChip(selected = tls == m, onClick = { tls = m }, label = {
+                        Text(when (m) { TlsMode.AUTO -> "Auto"; TlsMode.ON -> "TLS"; TlsMode.OFF -> "Plain" })
+                    })
+                }
+            }
+            Text(
+                when (tls) {
+                    TlsMode.AUTO -> "Tries TLS (ports 2010/3010) first, then plain (2001/3001)."
+                    TlsMode.ON -> "Always TLS: ports 2010/3010."
+                    TlsMode.OFF -> "Unencrypted: ports 2001/3001."
+                },
+                style = MaterialTheme.typography.labelSmall,
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(enabled = normalizeHost(host).isNotEmpty(), onClick = { onSave(SavedSettings(host, user, pass, tls)) }) {
                     Text("Save & connect")
                 }
                 if (onCancel != null) OutlinedButton(onClick = onCancel) { Text("Cancel") }

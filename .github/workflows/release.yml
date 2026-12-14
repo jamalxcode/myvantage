@@ -39,11 +39,15 @@ jobs:
             echo "::warning::KEYSTORE_BASE64 secret not set; APK will be debug-signed and won't upgrade cleanly between builds."
           fi
 
+      - name: Unit tests (protocol against a fake controller)
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testReleaseUnitTest
+
       - name: Build release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
-          chmod +x gradlew
           ./gradlew --no-daemon assembleRelease
           cp app/build/outputs/apk/release/app-release.apk VantageControl.apk
 

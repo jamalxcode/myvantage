@@ -1,6 +1,5 @@
 package com.vantagecontrol.app
 
-import android.util.Xml
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,18 +12,27 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import org.xmlpull.v1.XmlPullParser
-import java.io.ByteArrayOutputStream
+import org.xml.sax.Attributes
+import org.xml.sax.InputSource
+import org.xml.sax.helpers.DefaultHandler
+import java.io.Closeable
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.StringReader
+import java.net.ConnectException
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
+import javax.xml.parsers.SAXParserFactory
 
 /*
  * Vantage InFusion local protocol, modelled on loopj/aiovantage:
@@ -32,16 +40,56 @@ import javax.net.ssl.X509TrustManager
  *  - Host Command service: line based text on port 3001 (plain) / 3010 (TLS)
  * Controllers use self-signed certificates, so TLS is used without certificate
  * verification (same as aiovantage's default context).
+ *
+ * This file is plain JVM code (no Android APIs) so it can be unit tested.
  */
 
-class VantageException(msg: String) : Exception(msg)
+open class VantageException(msg: String, cause: Throwable? = null) : Exception(msg, cause)
+
+/** Bad or missing credentials. Retrying won't help, so the session stops. */
+class LoginException(
+    msg: String = "Login failed: wrong username or password. The user also needs Read State, " +
+        "Write State and Read Config permissions in Design Center.",
+) : VantageException(msg)
+
+/** Host command error codes, from aiovantage's errors.py. */
+private val COMMAND_ERRORS = mapOf(
+    4 to "invalid parameter",
+    5 to "wrong number of parameters",
+    6 to "syntax error",
+    7 to "invalid object",
+    8 to "not implemented",
+    12 to "failed",
+    14 to "not configured",
+    16 to "not initialized",
+    17 to "not supported",
+    20 to "object is offline",
+    21 to "login required",
+    23 to "login failed",
+)
+
+/** Error code from an "R:ERROR:<code> <command>" reply, or null if the line isn't an error. */
+fun commandErrorCode(line: String): Int? =
+    if (!line.startsWith("R:ERROR")) null
+    else Regex("^R:ERROR:(\\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+
+/** Human-readable explanation of an "R:ERROR" reply. */
+fun describeCommandError(line: String): String {
+    val code = commandErrorCode(line) ?: return line
+    return COMMAND_ERRORS[code]?.let { "Controller: $it" } ?: "Controller error ${if (code >= 0) code else ""}".trim()
+}
 
 data class ConnectionSettings(
     val host: String,
     val username: String,
     val password: String,
     val useTls: Boolean = true,
-)
+    val configPort: Int = if (useTls) 2010 else 2001,
+    val commandPort: Int = if (useTls) 3010 else 3001,
+) {
+    // Never let the password end up in logs or crash reports.
+    override fun toString() = "ConnectionSettings(host=$host, user=$username, tls=$useTls)"
+}
 
 data class VObject(
     val vid: Int,
@@ -59,46 +107,93 @@ private object TrustAll : X509TrustManager {
     override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
 }
 
-private fun openSocket(host: String, port: Int, tls: Boolean): Socket {
-    val raw = Socket()
-    raw.connect(InetSocketAddress(host, port), 10_000)
-    raw.keepAlive = true
-    raw.tcpNoDelay = true
-    if (!tls) return raw
-    val ctx = SSLContext.getInstance("TLS")
-    ctx.init(null, arrayOf(TrustAll), SecureRandom())
-    val ssl = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
-    ssl.startHandshake()
-    return ssl
+/** Turns low-level socket errors into messages a person can act on. */
+internal fun friendlyError(e: Throwable, host: String, port: Int): Throwable = when (e) {
+    is VantageException -> e
+    is UnknownHostException -> VantageException("Unknown host \"$host\"", e)
+    is NoRouteToHostException -> VantageException("No route to $host. Is the phone on the home network?", e)
+    is ConnectException -> VantageException("Can't connect to $host:$port (${socketReason(e)})", e)
+    is SocketTimeoutException -> VantageException("Timed out talking to $host:$port", e)
+    is SSLException -> VantageException("TLS failed on $host:$port. Try turning TLS off in settings.", e)
+    is IOException -> VantageException("Network error with $host:$port (${socketReason(e)})", e)
+    else -> e
 }
 
-/** Reads from a stream until a terminator byte sequence is seen. */
-private fun InputStream.readUntil(terminator: ByteArray, limit: Int = 8 shl 20): String {
-    val buf = ByteArrayOutputStream()
-    var match = 0
-    while (true) {
-        val b = read()
-        if (b < 0) throw VantageException("Connection closed by controller")
-        buf.write(b)
-        match = if (b.toByte() == terminator[match]) match + 1
-        else if (b.toByte() == terminator[0]) 1 else 0
-        if (match == terminator.size) return buf.toString(Charsets.UTF_8.name())
-        if (buf.size() > limit) throw VantageException("Response too large")
+/** Short reason from a socket error; Android's messages embed long errno text. */
+private fun socketReason(e: Throwable): String {
+    val m = e.message.orEmpty()
+    return when {
+        "ECONNREFUSED" in m || "refused" in m.lowercase() -> "connection refused"
+        "EHOSTUNREACH" in m -> "host unreachable"
+        "ENETUNREACH" in m -> "network unreachable"
+        "ETIMEDOUT" in m || "timed out" in m.lowercase() -> "timed out"
+        "ECONNRESET" in m || "reset" in m.lowercase() -> "connection reset"
+        "EPIPE" in m || "broken pipe" in m.lowercase() -> "connection closed"
+        m.isNotBlank() && m.length <= 60 -> m
+        else -> e.javaClass.simpleName
     }
 }
 
-private fun xmlEscape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;")
+internal fun openSocket(host: String, port: Int, tls: Boolean, timeoutMs: Int = 10_000): Socket {
+    val raw = Socket()
+    try {
+        raw.connect(InetSocketAddress(host, port), timeoutMs)
+        raw.keepAlive = true
+        raw.tcpNoDelay = true
+        raw.soTimeout = timeoutMs // bounds the TLS handshake; callers set their own read timeout after
+        if (!tls) return raw
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(null, arrayOf(TrustAll), SecureRandom())
+        val ssl = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
+        ssl.soTimeout = timeoutMs
+        ssl.startHandshake()
+        return ssl
+    } catch (e: Throwable) {
+        runCatching { raw.close() }
+        throw friendlyError(e, host, port)
+    }
+}
+
+/** Reads until [terminator] is seen (inclusive). Throws on EOF or when [limit] bytes are exceeded. */
+internal fun InputStream.readUntil(terminator: ByteArray, limit: Int = 16 shl 20): String {
+    var buf = ByteArray(4096)
+    var n = 0
+    val t = terminator.size
+    while (true) {
+        val b = read()
+        if (b < 0) throw VantageException("Connection closed by controller")
+        if (n == buf.size) {
+            if (n >= limit) throw VantageException("Response from controller is too large")
+            buf = buf.copyOf(minOf(n * 2, limit))
+        }
+        buf[n++] = b.toByte()
+        if (n >= t && buf[n - 1] == terminator[t - 1]) {
+            var match = true
+            for (i in 0 until t) if (buf[n - t + i] != terminator[i]) { match = false; break }
+            if (match) return String(buf, 0, n, Charsets.UTF_8)
+        }
+    }
+}
+
+internal fun xmlEscape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;")
     .replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
 
-/** Client for the ACI (configuration) service. Used to enumerate objects. */
-class ConfigClient(private val s: ConnectionSettings) {
-    private var socket: Socket? = null
-    private lateinit var input: InputStream
-    private lateinit var output: OutputStream
+/** Characters XML 1.0 forbids; controllers sometimes have them in names. */
+private val INVALID_XML_CHARS = Regex("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]")
 
-    private fun connect() {
-        val sock = openSocket(s.host, if (s.useTls) 2010 else 2001, s.useTls)
-        sock.soTimeout = 60_000
+/** Client for the ACI (configuration) service. Used to enumerate objects. Not thread-safe. */
+class ConfigClient(
+    private val s: ConnectionSettings,
+    private val readTimeoutMs: Int = 30_000,
+) : Closeable {
+    @Volatile private var socket: Socket? = null
+    private var input: InputStream? = null
+    private var output: OutputStream? = null
+
+    private fun ensureConnected() {
+        if (socket != null) return
+        val sock = openSocket(s.host, s.configPort, s.useTls)
+        sock.soTimeout = readTimeoutMs
         socket = sock
         input = sock.getInputStream().buffered()
         output = sock.getOutputStream()
@@ -106,181 +201,265 @@ class ConfigClient(private val s: ConnectionSettings) {
             val resp = request(
                 "<ILogin><Login><call><User>${xmlEscape(s.username)}</User>" +
                     "<Password>${xmlEscape(s.password)}</Password></call></Login></ILogin>\n",
-                "</ILogin>\n",
+                "</ILogin>",
             )
-            val ok = Regex("<return>\\s*(true|false)\\s*</return>").find(resp)?.groupValues?.get(1)
-            if (ok != "true") throw VantageException("Login failed: invalid username or password")
+            val ok = Regex("<return>\\s*(true|false)\\s*</return>", RegexOption.IGNORE_CASE)
+                .find(resp)?.groupValues?.get(1)?.lowercase()
+            if (ok != "true") { close(); throw LoginException() }
         }
     }
 
     private fun request(xml: String, terminator: String): String {
-        output.write(xml.toByteArray(Charsets.UTF_8))
-        output.flush()
-        return input.readUntil(terminator.toByteArray())
+        val out = output ?: throw VantageException("Config connection is closed")
+        val inp = input ?: throw VantageException("Config connection is closed")
+        try {
+            out.write(xml.toByteArray(Charsets.UTF_8))
+            out.flush()
+            // Replies end with "</Interface>\n". Matching without the newline also copes with
+            // "\r\n"; the leftover newline just precedes the next reply, which is harmless.
+            return inp.readUntil(terminator.toByteArray())
+        } catch (e: Throwable) {
+            close() // the stream position is unknown now; never reuse it
+            throw friendlyError(e, s.host, s.configPort)
+        }
     }
 
     private fun rpc(body: String): String {
-        val resp = request("<IConfiguration>$body</IConfiguration>\n", "</IConfiguration>\n")
-        if (resp.contains("<IConfiguration>") && !resp.contains("<return")) {
-            throw VantageException("Controller rejected request (login required?)")
+        val resp = request("<IConfiguration>$body</IConfiguration>\n", "</IConfiguration>")
+        if (!resp.contains("<return", ignoreCase = true)) {
+            if (s.username.isEmpty()) throw LoginException("This controller requires a username and password")
+            throw VantageException("Controller rejected the configuration request")
         }
         return resp
     }
 
     /** Fetch every object of the given types (OpenFilter / GetFilterResults / CloseFilter). */
     suspend fun fetchObjects(types: List<String>): List<VObject> = withContext(Dispatchers.IO) {
-        if (socket == null) connect()
+        ensureConnected()
         val typeXml = types.joinToString("") { "<ObjectType>${xmlEscape(it)}</ObjectType>" }
         val openResp = rpc("<OpenFilter><call><Objects>$typeXml</Objects></call></OpenFilter>")
         val handle = Regex("<return>\\s*(\\d+)\\s*</return>").find(openResp)?.groupValues?.get(1)
-            ?: throw VantageException("OpenFilter failed")
-        val out = mutableListOf<VObject>()
+            ?: throw VantageException("Controller did not open an object filter")
+        val out = LinkedHashMap<Int, VObject>()
         try {
+            var pages = 0
             while (true) {
+                if (++pages > 2_000) throw VantageException("Controller returned too many object pages")
                 val resp = rpc(
                     "<GetFilterResults><call><Count>50</Count><WholeObject>true</WholeObject>" +
                         "<hFilter>$handle</hFilter></call></GetFilterResults>",
                 )
                 val batch = parseObjects(resp)
                 if (batch.isEmpty()) break
-                out += batch
+                batch.forEach { out[it.vid] = it }
             }
         } finally {
-            runCatching { rpc("<CloseFilter><call>$handle</call></CloseFilter>") }
+            if (socket != null) runCatching { rpc("<CloseFilter><call>$handle</call></CloseFilter>") }
         }
-        out
+        out.values.toList()
     }
 
-    fun close() {
-        runCatching { socket?.close() }
+    /** Safe to call from any thread; unblocks a pending read. */
+    override fun close() {
+        val sock = socket
         socket = null
+        input = null
+        output = null
+        runCatching { sock?.close() }
     }
 
     companion object {
-        /** Parses <Object VID="n"><Type VID="n"><Name>..</Name>...</Type></Object> entries. */
+        private val OBJECT_RE = Regex("<Object\\b[^>]*>.*?</Object>", RegexOption.DOT_MATCHES_ALL)
+        private val saxFactory: SAXParserFactory = SAXParserFactory.newInstance()
+
+        /**
+         * Parses `<Object VID="n"><Type VID="n"><Name>..</Name>...</Type></Object>` entries.
+         * Each object is parsed on its own, so one malformed object is skipped instead of
+         * failing the whole page.
+         */
         fun parseObjects(xml: String): List<VObject> {
-            val result = mutableListOf<VObject>()
-            val p = Xml.newPullParser()
-            p.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-            p.setInput(StringReader(xml))
-            var depthObject = -1
-            var type: String? = null
+            val clean = xml.replace(INVALID_XML_CHARS, "")
+            return OBJECT_RE.findAll(clean).mapNotNull { m -> runCatching { parseOne(m.value) }.getOrNull() }.toList()
+        }
+
+        private fun parseOne(chunk: String): VObject? {
+            var depth = 0
             var vid = 0
-            var fields = mutableMapOf<String, String>()
-            var currentField: String? = null
+            var type: String? = null
+            val fields = mutableMapOf<String, String>()
+            var field: String? = null
             val text = StringBuilder()
-            while (true) {
-                when (p.next()) {
-                    XmlPullParser.END_DOCUMENT -> return result
-                    XmlPullParser.START_TAG -> {
-                        if (p.name == "Object" && depthObject < 0) {
-                            depthObject = p.depth
-                            vid = p.getAttributeValue(null, "VID")?.toIntOrNull() ?: 0
-                        } else if (depthObject > 0 && p.depth == depthObject + 1) {
-                            type = p.name
-                            p.getAttributeValue(null, "VID")?.toIntOrNull()?.let { vid = it }
-                            fields = mutableMapOf()
-                        } else if (depthObject > 0 && p.depth == depthObject + 2) {
-                            currentField = p.name
-                            text.setLength(0)
+            val handler = object : DefaultHandler() {
+                override fun startElement(uri: String?, local: String?, qName: String, attrs: Attributes) {
+                    depth++
+                    when (depth) {
+                        1 -> vid = attrs.getValue("VID")?.trim()?.toIntOrNull() ?: 0
+                        2 -> {
+                            type = qName
+                            attrs.getValue("VID")?.trim()?.toIntOrNull()?.let { vid = it }
                         }
-                    }
-                    XmlPullParser.TEXT -> if (currentField != null) text.append(p.text)
-                    XmlPullParser.END_TAG -> {
-                        if (depthObject > 0 && p.depth == depthObject + 2 && currentField != null) {
-                            fields[currentField!!] = text.toString().trim()
-                            currentField = null
-                        } else if (p.name == "Object" && p.depth == depthObject) {
-                            type?.let { if (vid > 0) result += VObject(vid, it, fields) }
-                            depthObject = -1; type = null
-                        }
+                        3 -> { field = qName; text.setLength(0) }
                     }
                 }
+
+                override fun characters(ch: CharArray, start: Int, length: Int) {
+                    if (field != null) text.append(ch, start, length)
+                }
+
+                override fun endElement(uri: String?, local: String?, qName: String) {
+                    if (depth == 3) field?.let { fields[it] = text.toString().trim() }
+                    if (depth == 3) field = null
+                    depth--
+                }
             }
+            synchronized(saxFactory) { saxFactory.newSAXParser() }.parse(InputSource(StringReader(chunk)), handler)
+            val t = type ?: return null
+            return if (vid > 0) VObject(vid, t, fields) else null
         }
     }
 }
 
 /**
  * Client for the Host Command service. Supports request/response commands and
- * pushes unsolicited status lines ("S:...") to [events].
+ * pushes unsolicited lines ("S:...", "EL:...", stray "R:...") to [events].
  */
-class CommandClient(private val s: ConnectionSettings, private val scope: CoroutineScope) {
-    private var socket: Socket? = null
-    private var output: OutputStream? = null
+class CommandClient(
+    private val s: ConnectionSettings,
+    private val scope: CoroutineScope,
+    private val readTimeoutMs: Int = 120_000,
+    private val replyTimeoutMs: Long = 10_000,
+) : Closeable {
+    @Volatile private var socket: Socket? = null
+    @Volatile private var output: OutputStream? = null
     private var readerJob: Job? = null
     private val mutex = Mutex()
     @Volatile private var pending: Pair<String, CompletableDeferred<String>>? = null
 
-    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val events: SharedFlow<String> = _events
 
-    /** Emits once if the connection drops. */
+    /** Completes once, with the cause, when the connection is gone (including after [close]). */
     val disconnected = CompletableDeferred<Throwable>()
 
-    suspend fun connect() = withContext(Dispatchers.IO) {
-        val sock = openSocket(s.host, if (s.useTls) 3010 else 3001, s.useTls)
-        sock.soTimeout = 120_000 // ECHO keepalive every 60s; silence means a dead link
+    val isOpen: Boolean get() = socket != null && !disconnected.isCompleted
+
+    suspend fun connect() {
+        val sock = withContext(Dispatchers.IO) { openSocket(s.host, s.commandPort, s.useTls) }
+        // The keepalive gets a reply every 60s, so this much silence means the link is dead.
+        sock.soTimeout = readTimeoutMs
         socket = sock
         output = sock.getOutputStream()
         val input = sock.getInputStream().buffered()
         readerJob = scope.launch(Dispatchers.IO) {
-            try {
+            val cause: Throwable = try {
                 while (true) {
-                    val line = input.readUntil("\n".toByteArray()).trimEnd('\r', '\n')
+                    val line = input.readUntil(NL).trim()
                     if (line.isEmpty()) continue
                     if (line.startsWith("R:")) {
                         val p = pending
-                        if (p != null && responseMatches(line, p.first)) {
-                            pending = null
-                            p.second.complete(line)
-                            continue
-                        }
+                        if (p != null && responseMatches(line, p.first) && p.second.complete(line)) continue
                     }
                     _events.tryEmit(line)
                 }
+                @Suppress("UNREACHABLE_CODE") VantageException("unreachable")
+            } catch (t: SocketTimeoutException) {
+                VantageException("No data from controller for ${readTimeoutMs / 1000}s", t)
             } catch (t: Throwable) {
-                pending?.second?.completeExceptionally(t)
-                disconnected.complete(t)
+                friendlyError(t, s.host, s.commandPort)
             }
+            disconnected.complete(cause)
+            pending?.second?.completeExceptionally(cause)
+            runCatching { sock.close() }
         }
         if (s.username.isNotEmpty()) {
             val r = send("LOGIN ${quote(s.username)} ${quote(s.password)}")
-            if (r.startsWith("R:ERROR")) throw VantageException("Login failed: invalid username or password")
+            if (r.startsWith("R:ERROR")) throw LoginException()
+        } else {
+            // Same check aiovantage uses: VERSION fails with code 21 when a login is required.
+            val r = send("VERSION")
+            if (commandErrorCode(r) == 21) throw LoginException("This controller requires a username and password")
         }
     }
 
     private fun responseMatches(line: String, cmd: String): Boolean {
         if (line.startsWith("R:ERROR")) return true
-        val verb = cmd.substringBefore(' ').uppercase()
+        val verb = cmd.trim().substringBefore(' ').uppercase()
         return line.substring(2).substringBefore(' ').uppercase() == verb
     }
 
-    /** Sends a command and waits for its "R:" response line. */
-    suspend fun send(cmd: String, timeoutMs: Long = 10_000): String = mutex.withLock {
-        val d = CompletableDeferred<String>()
-        pending = cmd to d
-        withContext(Dispatchers.IO) {
-            val out = output ?: throw VantageException("Not connected")
-            out.write("$cmd\n".toByteArray(Charsets.UTF_8))
-            out.flush()
-        }
+    private suspend fun write(line: String) = withContext(Dispatchers.IO) {
+        val out = output ?: throw VantageException("Not connected")
         try {
-            withTimeoutOrNull(timeoutMs) { d.await() }
-                ?: throw VantageException("No reply to: ${cmd.substringBefore(' ')}")
-        } finally {
-            if (pending?.second === d) pending = null
+            out.write("$line\n".toByteArray(Charsets.UTF_8))
+            out.flush()
+        } catch (e: IOException) {
+            throw friendlyError(e, s.host, s.commandPort)
         }
     }
 
-    fun close() {
-        readerJob?.cancel()
-        runCatching { socket?.close() }
+    /** Sends a command and waits for its "R:" response line (an "R:ERROR..." line is returned, not thrown). */
+    suspend fun send(cmd: String, timeoutMs: Long = replyTimeoutMs): String {
+        val line = sanitize(cmd)
+        return mutex.withLock {
+            if (!isOpen) throw VantageException("Not connected")
+            val d = CompletableDeferred<String>()
+            pending = line to d
+            try {
+                // The reader may have died between the check above and publishing `pending`.
+                if (disconnected.isCompleted) throw VantageException("Not connected")
+                write(line)
+                withTimeoutOrNull(timeoutMs) { d.await() }
+                    ?: throw VantageException("No reply to ${line.substringBefore(' ')}")
+            } finally {
+                if (pending?.second === d) pending = null
+            }
+        }
+    }
+
+    /** Sends a command without waiting for a reply (used for the keepalive). */
+    suspend fun sendNoReply(cmd: String) {
+        val line = sanitize(cmd)
+        mutex.withLock {
+            if (!isOpen) throw VantageException("Not connected")
+            write(line)
+        }
+    }
+
+    /** Safe to call from any thread, any number of times. */
+    override fun close() {
+        val sock = socket
         socket = null
         output = null
+        disconnected.complete(VantageException("Closed"))
+        pending?.second?.completeExceptionally(VantageException("Closed"))
+        runCatching { sock?.close() }
+        readerJob?.cancel()
     }
 
     companion object {
+        private val NL = "\n".toByteArray()
         fun quote(v: String) = "\"" + v.replace("\"", "\"\"") + "\""
+
+        /** A newline inside a command would let it inject a second command. */
+        internal fun sanitize(cmd: String) = cmd.replace('\r', ' ').replace('\n', ' ').trim()
     }
+}
+
+/**
+ * Works out whether the controller accepts TLS, the way aiovantage's discovery does:
+ * try the TLS host-command port first, then fall back to the plain one.
+ * Returns true for TLS, false for plain; throws if neither is reachable.
+ */
+fun detectTls(host: String, timeoutMs: Int = 5_000): Boolean {
+    val tlsError = try {
+        openSocket(host, 3010, tls = true, timeoutMs = timeoutMs).close()
+        return true
+    } catch (e: Throwable) { e }
+    val plainError = try {
+        openSocket(host, 3001, tls = false, timeoutMs = timeoutMs).close()
+        return false
+    } catch (e: Throwable) { e }
+    // Neither port worked. Port 3010 refusing but 3001 failing differently is still "unreachable".
+    val reason = (plainError.cause ?: plainError).let { socketReason(it) }
+    throw VantageException("Can't reach the controller at $host on port 3010 or 3001 ($reason)", tlsError)
 }

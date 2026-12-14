@@ -1,0 +1,156 @@
+package com.vantagecontrol.app
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+class CommandClientTest {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @After fun tearDown() { scope.cancel() }
+
+    private fun settings(port: Int, user: String = "admin", pass: String = "secret") =
+        ConnectionSettings("127.0.0.1", user, pass, useTls = false, configPort = port, commandPort = port)
+
+    /** A host-command service that understands a few commands and pushes a status line. */
+    private fun controller(requireLogin: Boolean = true, loginOk: Boolean = true) = FakeController { c ->
+        var authed = !requireLogin
+        while (true) {
+            val line = c.readLine() ?: break
+            val verb = line.substringBefore(' ')
+            when {
+                verb == "LOGIN" -> if (loginOk) { authed = true; c.send("R:LOGIN SUCCESSFUL\r\n") } else c.send("R:ERROR:23 LOGIN\r\n")
+                !authed -> c.send("R:ERROR:21 $verb\r\n")
+                verb == "VERSION" -> c.send("R:VERSION 3.6.0.7\r\n")
+                verb == "GETLOAD" -> {
+                    // Unsolicited status interleaved before the reply, as a busy controller does.
+                    c.send("S:LOAD 99 25.000\r\n")
+                    c.send("R:GETLOAD ${line.split(' ')[1]} 50.000\r\n")
+                }
+                verb == "LOAD" -> c.send("R:LOAD ${line.substringAfter(' ')}\r\n")
+                verb == "SILENT" -> { /* never replies */ }
+                verb == "BAD" -> c.send("R:ERROR:7 BAD\r\n")
+                verb == "DROP" -> { c.socket.close(); break }
+                else -> c.send("R:$verb\r\n")
+            }
+        }
+    }
+
+    @Test fun loginCommandsAndStatusEvents() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope)
+            c.connect()
+            val event = scope.async { c.events.first { it.startsWith("S:LOAD") } }
+            delay(50)
+            assertEquals("R:GETLOAD 12 50.000", c.send("GETLOAD 12"))
+            assertEquals("S:LOAD 99 25.000", withTimeout(2_000) { event.await() })
+            assertEquals("R:LOAD 12 75.0", c.send("LOAD 12 75.0"))
+            c.close()
+        }
+    }
+
+    @Test fun wrongPasswordIsLoginException() = runBlocking {
+        controller(loginOk = false).use { fake ->
+            try { CommandClient(settings(fake.port), scope).connect(); fail() } catch (e: LoginException) { }
+        }
+    }
+
+    @Test fun loginRequiredWithoutCredentialsIsLoginException() = runBlocking {
+        controller(requireLogin = true).use { fake ->
+            try {
+                CommandClient(settings(fake.port, user = "", pass = ""), scope).connect(); fail()
+            } catch (e: LoginException) { assertTrue(e.message!!.contains("requires")) }
+        }
+    }
+
+    @Test fun noLoginNeededWorksWithoutCredentials() = runBlocking {
+        controller(requireLogin = false).use { fake ->
+            val c = CommandClient(settings(fake.port, user = "", pass = ""), scope)
+            c.connect()
+            assertEquals("R:GETLOAD 5 50.000", c.send("GETLOAD 5"))
+            c.close()
+        }
+    }
+
+    @Test fun errorRepliesAreReturnedAndDescribed() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope); c.connect()
+            val r = c.send("BAD 1")
+            assertEquals(7, commandErrorCode(r))
+            assertEquals("Controller: invalid object", describeCommandError(r))
+            c.close()
+        }
+    }
+
+    @Test fun timeoutDoesNotBreakLaterCommands() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope, replyTimeoutMs = 300); c.connect()
+            try { c.send("SILENT"); fail() } catch (e: VantageException) { assertTrue(e.message!!.contains("No reply")) }
+            assertEquals("R:GETLOAD 3 50.000", c.send("GETLOAD 3"))
+            c.close()
+        }
+    }
+
+    @Test fun droppedConnectionFailsFastAndSignals() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope); c.connect()
+            val start = System.currentTimeMillis()
+            try { c.send("DROP"); fail() } catch (e: Exception) { /* closed */ }
+            assertTrue("should fail well before the 10s timeout", System.currentTimeMillis() - start < 3_000)
+            withTimeout(2_000) { c.disconnected.await() }
+            assertFalse(c.isOpen)
+            try { c.send("GETLOAD 1"); fail() } catch (e: VantageException) { assertTrue(e.message!!.contains("Not connected")) }
+        }
+    }
+
+    @Test fun silenceTriggersReadTimeout() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope, readTimeoutMs = 500); c.connect()
+            val cause = withTimeout(3_000) { c.disconnected.await() }
+            assertTrue(cause.message!!.contains("No data"))
+        }
+    }
+
+    @Test fun closeUnblocksPendingSend() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope); c.connect()
+            val pending = scope.async { runCatching { c.send("SILENT") } }
+            delay(200)
+            c.close()
+            val r = withTimeout(2_000) { pending.await() }
+            assertTrue(r.isFailure)
+        }
+    }
+
+    @Test fun newlinesCannotInjectCommands() = runBlocking {
+        val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
+        FakeController { c ->
+            while (true) {
+                val l = c.readLine() ?: break
+                seen += l
+                c.send("R:${l.substringBefore(' ')}\r\n")
+            }
+        }.use { fake ->
+            val c = CommandClient(settings(fake.port, user = "", pass = ""), scope); c.connect()
+            c.send("LOAD 1 100\nLOAD 2 100")
+            delay(100)
+            assertEquals(listOf("VERSION", "LOAD 1 100 LOAD 2 100"), seen.toList())
+            c.close()
+        }
+    }
+
+    @Test fun passwordQuoting() {
+        assertEquals("\"pa\"\"ss word\"", CommandClient.quote("pa\"ss word"))
+    }
+}

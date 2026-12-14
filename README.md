@@ -24,14 +24,18 @@ Needs Android 8.0 (API 26) or newer.
 - **Live status**: keypad presses and other changes show up instantly.
 - Everything is grouped by **area**, with search.
 - **Console** tab: shows all controller traffic and lets you send raw host commands (e.g. `GETLOAD 123`) for troubleshooting.
-- Credentials are stored with `EncryptedSharedPreferences` (backed by the Android Keystore). Backups are turned off.
-- Reconnects automatically with backoff and a keepalive.
+- **Find controllers** on the network automatically (mDNS, the same `_secure_aci._tcp` / `_aci._tcp` services Home Assistant uses).
+- **Encryption: Auto / TLS / Plain.** Auto tries TLS first and falls back to the plain ports, like aiovantage.
+- **Works offline:** the last device list is saved, so the app opens instantly and still shows your rooms when the controller can't be reached.
+- **Clear errors:** controller error codes (e.g. "object is offline", "login required") are shown as messages. If a command fails, the switch or slider goes back to where it was.
+- Credentials are stored with `EncryptedSharedPreferences` (backed by the Android Keystore) and are left out of cloud backup and device-to-device transfer.
 
 ## Setup
 
 1. Put your phone on the same network as the controller.
-2. Enter the controller's IP, plus a username and password if your project has authentication turned on.
-3. Leave **Use TLS** on (ports 2010/3010). If it can't connect, try turning it off; some 3.x controllers only have the plain ports 2001/3001 open.
+2. Tap **Find controllers**, or type the controller's IP. A DHCP reservation (fixed IP) for the controller is recommended.
+3. Enter a username and password if your project has authentication turned on. A non-admin user needs the **Read State**, **Write State** and **Read Config** permissions in Design Center.
+4. Leave **Encryption** on **Auto**.
 
 ## Design
 
@@ -77,19 +81,52 @@ Controllers ship self-signed certificates, so the app connects with TLS but **do
 
 ```
 app/src/main/java/com/vantagecontrol/app/
-├── VantageProtocol.kt   ConfigClient (XML/ACI) + CommandClient (host commands)
-├── VantageViewModel.kt  Session lifecycle, reconnect/backoff, device state, credentials
+├── VantageProtocol.kt   ConfigClient (XML/ACI) + CommandClient (host commands); pure JVM, unit-tested
+├── VantageViewModel.kt  Session lifecycle, reconnect/backoff, device state, commands
+├── SettingsStore.kt     Encrypted credentials (crash-safe) + saved device list
+├── Discovery.kt         mDNS controller discovery (NsdManager)
 └── MainActivity.kt      Jetpack Compose UI (Material 3): Lights / Blinds / Scenes / Console + Settings
 ```
 
 - **Kotlin + Jetpack Compose + coroutines**, a single activity, and one `AndroidViewModel`.
 - `CommandClient` runs a reader coroutine. Each `R:` reply is matched to the command waiting for it (commands go one at a time behind a mutex, with a 10 s timeout). Unsolicited `S:`/`EL:` lines go to a `SharedFlow` that updates device state.
-- Session loop: fetch the config, connect host commands, subscribe, read initial levels, then keepalive. Any failure leads to a reconnect with exponential backoff (2 s to 30 s). A bad login stops retrying and shows the error.
+- Session loop: pick TLS or plain, fetch the config, connect host commands, subscribe, read initial levels (in the background), then keepalive. Any failure leads to a reconnect with exponential backoff. A bad login stops retrying and shows the error. Sessions run only while the app is in the foreground.
 - Slider changes are applied optimistically and then confirmed by `S:LOAD` events.
+
+### Robustness
+
+| Failure | What the app does |
+|---|---|
+| Controller unreachable, Wi-Fi drops, controller reboots | Shows an "Offline" banner and keeps the saved device list. Reconnects with backoff (1 s to 30 s), and right away when the network comes back. |
+| Link dies silently (half-open TCP) | `ECHO` keepalive every 60 s; 120 s without data counts as a dead link, which triggers a reconnect. |
+| Stuck connect or TLS handshake | Every connect, handshake and read has a timeout, and sockets are closed on failure. |
+| Wrong password / login required | Stops retrying and says what's wrong (including the permissions hint) until settings change. |
+| One malformed object in the config | That object is skipped; the rest load. Characters XML doesn't allow are stripped. |
+| One category fails to load (e.g. blinds) | The others still load; the failed category comes from the saved list. |
+| A command fails or is rejected (`R:ERROR:<code>`) | A message explains it, and an optimistic UI change is undone. |
+| A controller doesn't answer `GETLOAD`/`GETBLIND` | Short timeouts; after 3 misses in a row the app stops asking. Controls keep working. |
+| App goes to the background | Disconnects (no battery drain or stale sockets), and reconnects when you return. |
+| Encrypted storage can't be read (Keystore reset) | Resets it instead of crashing, so you re-enter the settings. |
+| A newline in a console command | Removed, so one typed command can't send several. |
+
+### Tests
+
+`app/src/test` has unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
+- login success, failure and "required"
+- paging through objects, and malformed objects
+- dropped connections, silent controllers and timeouts
+- status events mixed in with replies
+- error codes and command injection
+
+CI runs them before every release:
+
+```bash
+./gradlew testDebugUnitTest
+```
 
 ### Known limitations / not yet tested
 
-- Not yet tested against a live controller. If something doesn't respond, check the Console tab for `R:ERROR` replies.
+- Not yet tested against a real controller (tested against a simulated one). If something doesn't respond, check the Console tab for `R:ERROR` replies.
 - `GETBLIND` / `BLIND …` may not work for every blind type (e.g. some Somfy children).
 - Not yet supported: thermostats, RGB / color-temperature loads, sensors, keypad buttons, GMem variables. aiovantage covers all of these and is the reference for adding them.
 

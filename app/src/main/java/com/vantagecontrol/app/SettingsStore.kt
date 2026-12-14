@@ -1,0 +1,113 @@
+package com.vantagecontrol.app
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.util.Log
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class TlsMode { AUTO, ON, OFF }
+
+data class SavedSettings(
+    val host: String,
+    val username: String,
+    val password: String,
+    val tlsMode: TlsMode = TlsMode.AUTO,
+)
+
+/**
+ * Credentials live in EncryptedSharedPreferences. That can fail (Keystore key lost after a
+ * restore or device transfer, OEM Keystore bugs). Instead of crashing at launch, the store wipes
+ * the unreadable file and starts again, and as a last resort keeps settings in memory only.
+ * The device list cache holds no secrets, so it uses plain preferences.
+ */
+class SettingsStore(private val ctx: Context) {
+    private val secure: SharedPreferences? = openSecure()
+    private val cache: SharedPreferences = ctx.getSharedPreferences("vantage_cache", Context.MODE_PRIVATE)
+    private var memory: SavedSettings? = null
+
+    /** False when settings can't be saved across restarts. */
+    val persistent: Boolean get() = secure != null
+
+    private fun create(): SharedPreferences {
+        val key = MasterKey.Builder(ctx).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+        return EncryptedSharedPreferences.create(
+            ctx, FILE, key,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
+    }
+
+    private fun openSecure(): SharedPreferences? = try {
+        create().also { it.all } // force a decrypt now, so corruption shows up here
+    } catch (e: Exception) {
+        Log.w(TAG, "Secure prefs unreadable, resetting", e)
+        runCatching { ctx.deleteSharedPreferences(FILE) }
+        try { create() } catch (e2: Exception) {
+            Log.e(TAG, "Secure prefs unavailable; settings kept in memory only", e2)
+            null
+        }
+    }
+
+    fun load(): SavedSettings? {
+        val p = secure ?: return memory
+        return try {
+            val host = p.getString("host", null)?.takeIf { it.isNotBlank() } ?: return null
+            val mode = when {
+                p.contains("tlsMode") -> runCatching { TlsMode.valueOf(p.getString("tlsMode", "AUTO")!!) }.getOrDefault(TlsMode.AUTO)
+                p.contains("tls") -> if (p.getBoolean("tls", true)) TlsMode.ON else TlsMode.OFF // v1.0.x settings
+                else -> TlsMode.AUTO
+            }
+            SavedSettings(host, p.getString("user", "") ?: "", p.getString("pass", "") ?: "", mode)
+        } catch (e: Exception) {
+            Log.w(TAG, "Couldn't read settings", e)
+            null
+        }
+    }
+
+    fun save(s: SavedSettings) {
+        memory = s
+        val p = secure ?: return
+        runCatching {
+            p.edit().clear().putString("host", s.host).putString("user", s.username)
+                .putString("pass", s.password).putString("tlsMode", s.tlsMode.name).apply()
+        }.onFailure { Log.w(TAG, "Couldn't save settings", it) }
+    }
+
+    /** Last device list fetched from [host], so the app has something to show when offline. */
+    fun loadDevices(host: String): Map<Int, Device> = try {
+        val root = JSONObject(cache.getString("devices", null) ?: "{}")
+        if (root.optString("host") != host) emptyMap() else {
+            val arr = root.optJSONArray("items") ?: JSONArray()
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val kind = runCatching { Kind.valueOf(o.getString("kind")) }.getOrNull() ?: return@mapNotNull null
+                Device(
+                    vid = o.getInt("vid"), name = o.optString("name"), area = o.optString("area", "Other"),
+                    kind = kind, type = o.optString("type"), isRelay = o.optBoolean("relay"),
+                )
+            }.associateBy { it.vid }
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Device cache unreadable", e)
+        emptyMap()
+    }
+
+    fun saveDevices(host: String, devices: Collection<Device>) {
+        runCatching {
+            val arr = JSONArray()
+            devices.forEach {
+                arr.put(JSONObject().put("vid", it.vid).put("name", it.name).put("area", it.area)
+                    .put("kind", it.kind.name).put("type", it.type).put("relay", it.isRelay))
+            }
+            cache.edit().putString("devices", JSONObject().put("host", host).put("items", arr).toString()).apply()
+        }
+    }
+
+    private companion object {
+        const val FILE = "vantage_secure"
+        const val TAG = "SettingsStore"
+    }
+}
