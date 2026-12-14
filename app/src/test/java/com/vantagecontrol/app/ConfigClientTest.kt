@@ -72,7 +72,8 @@ class ConfigClientTest {
 
     @Test fun missingCredentialsWhenRequiredIsLoginException() = runBlocking {
         FakeController { c ->
-            while (c.readLine() != null) c.send("<IConfiguration><OpenFilter></OpenFilter></IConfiguration>\n")
+            // Without a login, GetSysInfo answers with no <SysInfo>.
+            while (c.readLine() != null) c.send("<IIntrospection><GetSysInfo><return></return></GetSysInfo></IIntrospection>\n")
         }.use { fake ->
             try {
                 ConfigClient(settings(fake.port, user = "", pass = "")).use { it.fetchObjects(listOf("Load")) }
@@ -129,6 +130,48 @@ class ConfigClientTest {
         }.use { fake ->
             runCatching { ConfigClient(settings(fake.port, pass = "a<b>&\"c")).use { it.fetchObjects(listOf("Load")) } }
             assertTrue(loginLine, loginLine.contains("<Password>a&lt;b&gt;&amp;&quot;c</Password>"))
+        }
+    }
+
+    @Test fun noLoginControllerWorksWithoutCredentials() = runBlocking {
+        FakeController { c ->
+            var pages = 0
+            while (true) {
+                val line = c.readLine() ?: break
+                when {
+                    line.startsWith("<IIntrospection>") ->
+                        c.send("<IIntrospection><GetSysInfo><return><SysInfo><MasterNumber>1</MasterNumber></SysInfo></return></GetSysInfo></IIntrospection>\n")
+                    line.contains("<OpenFilter>") ->
+                        c.send("<IConfiguration><OpenFilter><return>3</return></OpenFilter></IConfiguration>\n")
+                    line.contains("<GetFilterResults>") -> c.send(
+                        if (pages++ == 0) "<IConfiguration><GetFilterResults><return><Object VID=\"1\"><Area VID=\"1\"><Name>Hall</Name></Area></Object></return></GetFilterResults></IConfiguration>\n"
+                        else "<IConfiguration><GetFilterResults><return/></GetFilterResults></IConfiguration>\n",
+                    )
+                    else -> c.send("<IConfiguration><CloseFilter><return>true</return></CloseFilter></IConfiguration>\n")
+                }
+            }
+        }.use { fake ->
+            ConfigClient(settings(fake.port, user = "", pass = "")).use { cfg ->
+                assertEquals(listOf("Hall"), cfg.fetchObjects(listOf("Area")).map { it.name })
+            }
+        }
+    }
+
+    @Test fun rejectedRequestIsNotMistakenForMissingLogin() = runBlocking {
+        FakeController { c ->
+            while (true) {
+                val line = c.readLine() ?: break
+                if (line.startsWith("<IIntrospection>"))
+                    c.send("<IIntrospection><GetSysInfo><return><SysInfo/></return></GetSysInfo></IIntrospection>\n")
+                else c.send("<IConfiguration><OpenFilter></OpenFilter></IConfiguration>\n")
+            }
+        }.use { fake ->
+            try {
+                ConfigClient(settings(fake.port, user = "", pass = "")).use { it.fetchObjects(listOf("Bogus")) }
+                fail("expected VantageException")
+            } catch (e: VantageException) {
+                assertTrue("must not stop the app as a login problem", e !is LoginException)
+            }
         }
     }
 }

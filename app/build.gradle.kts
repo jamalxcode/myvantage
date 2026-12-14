@@ -10,6 +10,8 @@ android {
     defaultConfig {
         applicationId = "com.vantagecontrol.app"
         minSdk = 26
+        // Raising this to 37+ turns on Android 17's local network protection: the app would then
+        // need to declare and request ACCESS_LOCAL_NETWORK before it can reach the controller.
         targetSdk = 35
         // CI sets BUILD_NUMBER so every release can install over the previous one.
         val build = System.getenv("BUILD_NUMBER")?.toIntOrNull() ?: 1

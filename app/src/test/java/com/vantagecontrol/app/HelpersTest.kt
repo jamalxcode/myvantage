@@ -11,6 +11,7 @@ class HelpersTest {
         assertEquals("192.168.1.2", normalizeHost("https://192.168.1.2:3010/foo"))
         assertEquals("vantage.local", normalizeHost("vantage.local:2001"))
         assertEquals("fe80::1", normalizeHost("fe80::1"))
+        assertEquals("fe80::1", normalizeHost("[fe80::1]:3010"))
         assertEquals("", normalizeHost("   "))
     }
 

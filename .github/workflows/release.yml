@@ -14,6 +14,8 @@ concurrency:
 
 jobs:
   build:
+    # Releases are published as "latest", so only ever build them from main.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       BUILD_NUMBER: ${{ github.run_number }}
@@ -36,7 +38,9 @@ jobs:
             echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           else
-            echo "::warning::KEYSTORE_BASE64 secret not set; APK will be debug-signed and won't upgrade cleanly between builds."
+            # A debug-signed APK can't update the installed app, so don't publish one.
+            echo "::error::KEYSTORE_BASE64 secret is not set; refusing to publish an APK that can't upgrade."
+            exit 1
           fi
 
       - name: Unit tests (protocol against a fake controller)
@@ -56,7 +60,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v1.0.${{ github.run_number }}"
-          gh release create "$TAG" VantageControl.apk \
-            --title "MyVantage $TAG" \
-            --notes "Built from ${GITHUB_SHA::7}: $(git log -1 --pretty=%s)" \
-            --latest
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Re-run of the same build: replace the APK instead of failing.
+            gh release upload "$TAG" VantageControl.apk --clobber
+          else
+            gh release create "$TAG" VantageControl.apk \
+              --title "MyVantage $TAG" \
+              --notes "Built from ${GITHUB_SHA::7}: $(git log -1 --pretty=%s)" \
+              --latest
+          fi

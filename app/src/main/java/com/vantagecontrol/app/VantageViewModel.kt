@@ -15,9 +15,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -55,6 +56,7 @@ private val BLIND_TYPES = listOf(
 fun normalizeHost(input: String): String {
     var h = input.trim().substringAfter("://")
     h = h.substringBefore('/').substringBefore('?')
+    if (h.startsWith("[")) return h.substringAfter('[').substringBefore(']') // [v6]:port
     // Strip a port unless this is a bare IPv6 address.
     if (h.count { it == ':' } == 1) h = h.substringBefore(':')
     return h.removePrefix("[").removeSuffix("]")
@@ -76,8 +78,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     val log: StateFlow<List<String>> = _log
 
     /** One-off messages for a snackbar. */
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 16)
-    val messages: SharedFlow<String> = _messages
+    private val _messages = Channel<String>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val messages: Flow<String> = _messages.receiveAsFlow()
 
     @Volatile private var cmd: CommandClient? = null
     private var session: Job? = null
@@ -105,7 +107,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             .onFailure { Log.w(TAG, "No network callback", it) }
     }
 
-    private fun notify(msg: String) { _messages.tryEmit(msg) }
+    private fun notify(msg: String) { _messages.trySend(msg) }
 
     private fun appendLog(line: String) = _log.update { (it + line).takeLast(500) }
 
@@ -139,7 +141,6 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun sessionLoop(s: SavedSettings) {
         var backoff = 1_000L
         while (true) {
-            kick.tryReceive() // drop stale wake-ups
             var reachedConnected = false
             try {
                 runSession(s) { reachedConnected = true }
@@ -155,6 +156,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 appendLog("! ${e.message ?: e}")
             }
             if (reachedConnected) backoff = 1_000L
+            kick.tryReceive() // ignore wake-ups sent while the session was running
             withTimeoutOrNull(backoff) { kick.receive() }
             backoff = (backoff * 2).coerceAtMost(30_000)
         }
@@ -165,7 +167,11 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         val useTls = when (saved.tlsMode) {
             TlsMode.ON -> true
             TlsMode.OFF -> false
-            TlsMode.AUTO -> withContext(Dispatchers.IO) { detectTls(saved.host) }
+            TlsMode.AUTO -> if (store.tlsConfirmed(saved.host)) {
+                true // TLS worked before: a failure now is an outage, not a reason to send the password in the clear
+            } else {
+                withContext(Dispatchers.IO) { detectTls(saved.host) }.also { if (it) store.setTlsConfirmed(saved.host) }
+            }
         }
         val s = ConnectionSettings(saved.host, saved.username, saved.password, useTls)
         appendLog("Connecting to ${s.host} (${if (useTls) "TLS" else "plain"})")
@@ -202,7 +208,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             while (true) {
                 val lost = withTimeoutOrNull(60_000) { c.disconnected.await() }
                 if (lost != null) throw VantageException("Connection lost: ${lost.message ?: lost.javaClass.simpleName}")
-                runCatching { c.sendNoReply("ECHO") }
+                // Waits for the reply so a late R:ECHO / R:ERROR can't be taken as another command's answer.
+                try { c.send("ECHO", timeoutMs = 5_000) } catch (e: VantageException) { }
             }
         } finally {
             if (cmd === client) cmd = null
@@ -263,19 +270,27 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Reads current levels. Short timeouts; gives up on a category after repeated silence. */
     private suspend fun readInitialLevels(c: CommandClient, devices: Collection<Device>) {
-        suspend fun readAll(list: List<Device>, verb: String) {
+        // GETLOAD <vid>             -> R:GETLOAD <vid> <level>
+        // INVOKE <vid> Blind.GetPosition -> R:INVOKE <vid> <position> Blind.GetPosition
+        suspend fun readAll(list: List<Device>, request: (Int) -> String, replyVerb: String) {
             var misses = 0
             for (d in list) {
                 if (misses >= 3 || !c.isOpen) return
-                val r = try { c.send("$verb ${d.vid}", timeoutMs = 3_000) } catch (e: VantageException) { null }
+                val r = try {
+                    c.send(request(d.vid), timeoutMs = 3_000)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    null
+                }
                 if (r == null) { misses++; continue }
                 misses = 0
                 val t = r.split(' ')
-                if (t.size >= 3 && t[0] == "R:$verb") setLevel(t[1].toIntOrNull(), t[2].toFloatOrNull())
+                if (t.size >= 3 && t[0] == replyVerb && t[1] == d.vid.toString()) setLevel(d.vid, t[2].toFloatOrNull())
             }
         }
-        readAll(devices.filter { it.kind == Kind.LIGHT && it.type == "Load" }, "GETLOAD")
-        readAll(devices.filter { it.kind == Kind.BLIND && !it.type.contains("Group") }, "GETBLIND")
+        readAll(devices.filter { it.kind == Kind.LIGHT && it.type == "Load" }, { "GETLOAD $it" }, "R:GETLOAD")
+        readAll(devices.filter { it.kind == Kind.BLIND && !it.type.contains("Group") }, { "INVOKE $it Blind.GetPosition" }, "R:INVOKE")
     }
 
     private fun setLevel(vid: Int?, level: Float?) {
@@ -284,8 +299,12 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         _devices.update { m -> m[vid]?.let { m + (vid to it.copy(level = v)) } ?: m }
     }
 
-    private fun restoreLevel(vid: Int, level: Float?) {
-        _devices.update { m -> m[vid]?.let { m + (vid to it.copy(level = level)) } ?: m }
+    /** Undoes an optimistic change, unless a real status update has replaced it since. */
+    private fun restoreLevel(vid: Int, level: Float?, ifStill: Float) {
+        _devices.update { m ->
+            val d = m[vid] ?: return@update m
+            if (d.level == ifStill) m + (vid to d.copy(level = level)) else m
+        }
     }
 
     private fun handleEvent(line: String) {
@@ -330,14 +349,16 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         val lvl = String.format(Locale.US, "%.1f", level.coerceIn(0f, 100f))
         if (d.type == "Load") {
             val before = d.level
-            setLevel(vid, level) // optimistic; S:LOAD confirms
-            command("LOAD $vid $lvl") { restoreLevel(vid, before) }
+            val optimistic = level.coerceIn(0f, 100f)
+            setLevel(vid, optimistic) // optimistic; S:LOAD confirms
+            command("LOAD $vid $lvl") { restoreLevel(vid, before, ifStill = optimistic) }
         } else {
             command("INVOKE $vid Load.SetLevel $lvl")
         }
     }
 
-    fun blind(vid: Int, action: String) = command("BLIND $vid $action")
+    /** [action] is Open, Close or Stop (aiovantage: INVOKE <vid> Blind.Open etc.). */
+    fun blind(vid: Int, action: String) = command("INVOKE $vid Blind.$action")
     fun runScene(vid: Int) = command("INVOKE $vid Task.Start")
 
     fun raw(line: String) {

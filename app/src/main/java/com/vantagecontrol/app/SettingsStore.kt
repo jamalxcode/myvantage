@@ -76,6 +76,11 @@ class SettingsStore(private val ctx: Context) {
         }.onFailure { Log.w(TAG, "Couldn't save settings", it) }
     }
 
+    /** True once TLS has worked for [host]; AUTO mode then stays on TLS. */
+    fun tlsConfirmed(host: String) = cache.getString("tlsHost", null) == host
+
+    fun setTlsConfirmed(host: String) { cache.edit().putString("tlsHost", host).apply() }
+
     /** Last device list fetched from [host], so the app has something to show when offline. */
     fun loadDevices(host: String): Map<Int, Device> = try {
         val root = JSONObject(cache.getString("devices", null) ?: "{}")

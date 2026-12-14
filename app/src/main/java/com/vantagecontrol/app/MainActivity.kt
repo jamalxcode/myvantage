@@ -229,9 +229,9 @@ private fun BlindCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
                 Text(d.name, style = MaterialTheme.typography.bodyLarge)
                 Text(d.level?.let { "${it.toInt()}% open" } ?: d.type, style = MaterialTheme.typography.labelSmall)
             }
-            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "OPEN") }) { Icon(Icons.Default.KeyboardArrowUp, "Open") }
-            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "STOP") }) { Icon(Icons.Default.Stop, "Stop") }
-            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "CLOSE") }) { Icon(Icons.Default.KeyboardArrowDown, "Close") }
+            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Open") }) { Icon(Icons.Default.KeyboardArrowUp, "Open") }
+            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Stop") }) { Icon(Icons.Default.Stop, "Stop") }
+            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Close") }) { Icon(Icons.Default.KeyboardArrowDown, "Close") }
         }
     }
 }
@@ -279,7 +279,7 @@ private fun SettingsScreen(
 ) {
     var host by rememberSaveable { mutableStateOf(current?.host ?: "") }
     var user by rememberSaveable { mutableStateOf(current?.username ?: "") }
-    var pass by rememberSaveable { mutableStateOf(current?.password ?: "") }
+    var pass by remember { mutableStateOf(current?.password ?: "") } // not saveable: Bundles aren't encrypted
     var tls by rememberSaveable { mutableStateOf(current?.tlsMode ?: TlsMode.AUTO) }
     var showPass by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }

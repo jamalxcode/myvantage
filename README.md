@@ -64,14 +64,17 @@ Object types fetched (same lists as aiovantage):
 |---|---|---|
 | Log in | `LOGIN "user" "pass"` | `R:LOGIN …` or `R:ERROR…` |
 | Subscribe | `STATUS LOAD`, `STATUS BLIND` | `S:LOAD <vid> <level>`, `S:BLIND <vid> <pos>` |
-| Read a level | `GETLOAD <vid>`, `GETBLIND <vid>` | `R:GETLOAD <vid> <level>` |
+| Read a level | `GETLOAD <vid>`; `INVOKE <vid> Blind.GetPosition` | `R:GETLOAD <vid> <level>`; `R:INVOKE <vid> <pos> Blind.GetPosition` |
 | Set a light | `LOAD <vid> <0-100>` | |
-| Set a light group | `INVOKE <vid> Load.SetLevel <0-100>` | (LoadGroup implements the Load interface) |
-| Blind | `BLIND <vid> OPEN\|CLOSE\|STOP` | |
+| Set a light group | `INVOKE <vid> Load.SetLevel <0-100>` | `R:INVOKE …`, or `R:LOAD <vid> …` on older firmware |
+| Blind | `INVOKE <vid> Blind.Open\|Close\|Stop` | `R:INVOKE <vid> <rcode> Blind.Open` |
 | Scene | `INVOKE <vid> Task.Start` | |
-| Keepalive | `ECHO` every 60 s; 120 s of silence = dead link | |
+| Keepalive | `ECHO` every 60 s; 120 s of silence = dead link | `R:ECHO` |
+| Errors | | `R:ERROR:<code> <description>` (e.g. 20 = object offline, 21 = login required) |
 
-The classic `LOAD`/`BLIND` commands were chosen for single lights and blinds because they work on every firmware generation. `INVOKE` (also what aiovantage uses) is used where no classic command exists.
+Single lights use the classic `LOAD`/`GETLOAD` commands, which work on every firmware generation. Blinds, groups and scenes use `INVOKE`, exactly as aiovantage does. Replies are matched to their command by verb and object id, including the legacy verbs older firmware uses for some `INVOKE` calls. A late reply to a timed-out command is therefore never taken as the answer to the next one.
+
+On the config port, the app checks whether a login is required the same way aiovantage does (`IIntrospection.GetSysInfo`).
 
 ### TLS
 
@@ -100,11 +103,12 @@ app/src/main/java/com/vantagecontrol/app/
 | Controller unreachable, Wi-Fi drops, controller reboots | Shows an "Offline" banner and keeps the saved device list. Reconnects with backoff (1 s to 30 s), and right away when the network comes back. |
 | Link dies silently (half-open TCP) | `ECHO` keepalive every 60 s; 120 s without data counts as a dead link, which triggers a reconnect. |
 | Stuck connect or TLS handshake | Every connect, handshake and read has a timeout, and sockets are closed on failure. |
+| TLS stops answering after it has worked | Auto mode stays on TLS for that controller, so a TLS outage never sends the password over plain TCP. |
 | Wrong password / login required | Stops retrying and says what's wrong (including the permissions hint) until settings change. |
 | One malformed object in the config | That object is skipped; the rest load. Characters XML doesn't allow are stripped. |
 | One category fails to load (e.g. blinds) | The others still load; the failed category comes from the saved list. |
 | A command fails or is rejected (`R:ERROR:<code>`) | A message explains it, and an optimistic UI change is undone. |
-| A controller doesn't answer `GETLOAD`/`GETBLIND` | Short timeouts; after 3 misses in a row the app stops asking. Controls keep working. |
+| A controller doesn't answer `GETLOAD`/`Blind.GetPosition` | Short timeouts; after 3 misses in a row the app stops asking. Controls keep working. |
 | App goes to the background | Disconnects (no battery drain or stale sockets), and reconnects when you return. |
 | Encrypted storage can't be read (Keystore reset) | Resets it instead of crashing, so you re-enter the settings. |
 | A newline in a console command | Removed, so one typed command can't send several. |
@@ -127,7 +131,8 @@ CI runs them before every release:
 ### Known limitations / not yet tested
 
 - Not yet tested against a real controller (tested against a simulated one). If something doesn't respond, check the Console tab for `R:ERROR` replies.
-- `GETBLIND` / `BLIND …` may not work for every blind type (e.g. some Somfy children).
+- Blind position reporting may vary by blind type (e.g. some Somfy children).
+- `targetSdk` is 35. Raising it to 37+ turns on Android 17's local network protection, and the app would then have to request `ACCESS_LOCAL_NETWORK`.
 - Not yet supported: thermostats, RGB / color-temperature loads, sensors, keypad buttons, GMem variables. aiovantage covers all of these and is the reference for adding them.
 
 ## Building

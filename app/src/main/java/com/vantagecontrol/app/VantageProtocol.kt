@@ -206,6 +206,13 @@ class ConfigClient(
             val ok = Regex("<return>\\s*(true|false)\\s*</return>", RegexOption.IGNORE_CASE)
                 .find(resp)?.groupValues?.get(1)?.lowercase()
             if (ok != "true") { close(); throw LoginException() }
+        } else {
+            // Same check aiovantage uses: GetSysInfo only answers with <SysInfo> when no login is needed.
+            val resp = request("<IIntrospection><GetSysInfo><call></call></GetSysInfo></IIntrospection>\n", "</IIntrospection>")
+            if (!resp.contains("<SysInfo", ignoreCase = true)) {
+                close()
+                throw LoginException("This controller requires a username and password")
+            }
         }
     }
 
@@ -227,7 +234,6 @@ class ConfigClient(
     private fun rpc(body: String): String {
         val resp = request("<IConfiguration>$body</IConfiguration>\n", "</IConfiguration>")
         if (!resp.contains("<return", ignoreCase = true)) {
-            if (s.username.isEmpty()) throw LoginException("This controller requires a username and password")
             throw VantageException("Controller rejected the configuration request")
         }
         return resp
@@ -382,9 +388,17 @@ class CommandClient(
     }
 
     private fun responseMatches(line: String, cmd: String): Boolean {
+        val c = cmd.trim().split(' ')
+        val verb = c[0].uppercase()
+        // "R:ERROR:<code> <description>" doesn't say which command failed (aiovantage treats it as
+        // the reply to the command in flight), so it always answers the pending command.
         if (line.startsWith("R:ERROR")) return true
-        val verb = cmd.trim().substringBefore(' ').uppercase()
-        return line.substring(2).substringBefore(' ').uppercase() == verb
+        val r = line.substring(2).split(' ')
+        // Older firmware answers some INVOKE calls with a legacy verb (aiovantage's _LEGACY_REPLIES).
+        val accepted = if (verb == "INVOKE") setOfNotNull("INVOKE", LEGACY_REPLIES[c.getOrNull(2)]) else setOf(verb)
+        if (r[0].uppercase() !in accepted) return false
+        // These replies echo the object id; compare it when both sides have one.
+        return verb !in ID_VERBS || c.size < 2 || r.size < 2 || r[1] == c[1]
     }
 
     private suspend fun write(line: String) = withContext(Dispatchers.IO) {
@@ -416,14 +430,6 @@ class CommandClient(
         }
     }
 
-    /** Sends a command without waiting for a reply (used for the keepalive). */
-    suspend fun sendNoReply(cmd: String) {
-        val line = sanitize(cmd)
-        mutex.withLock {
-            if (!isOpen) throw VantageException("Not connected")
-            write(line)
-        }
-    }
 
     /** Safe to call from any thread, any number of times. */
     override fun close() {
@@ -438,6 +444,14 @@ class CommandClient(
 
     companion object {
         private val NL = "\n".toByteArray()
+        /** Legacy replies some older firmware sends instead of R:INVOKE, keyed by method. */
+        private val LEGACY_REPLIES = mapOf(
+            "Load.GetLevel" to "GETLOAD",
+            "Load.SetLevel" to "LOAD",
+            "Task.GetState" to "GETTASK",
+        )
+        /** Commands whose reply repeats the object id as its first argument. */
+        private val ID_VERBS = setOf("LOAD", "GETLOAD", "BLIND", "GETBLIND", "INVOKE", "TASK", "RAMPLOAD")
         fun quote(v: String) = "\"" + v.replace("\"", "\"\"") + "\""
 
         /** A newline inside a command would let it inject a second command. */

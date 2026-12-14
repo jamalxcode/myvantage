@@ -27,10 +27,16 @@ fun discoverControllers(ctx: Context): Flow<FoundController> = callbackFlow {
     val resolving = Semaphore(1)
 
     fun resolve(info: NsdServiceInfo, tls: Boolean) {
-        if (!resolving.tryAcquire(5, TimeUnit.SECONDS)) return
+        val acquired = try {
+            resolving.tryAcquire(5, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            return // discovery stopped
+        }
+        if (!acquired) return
         val done = { r: NsdServiceInfo ->
             @Suppress("DEPRECATION")
-            val host = if (Build.VERSION.SDK_INT >= 34) r.hostAddresses.firstOrNull()?.hostAddress else r.host?.hostAddress
+            val addrs = if (Build.VERSION.SDK_INT >= 34) r.hostAddresses else listOfNotNull(r.host)
+            val host = (addrs.firstOrNull { it is java.net.Inet4Address } ?: addrs.firstOrNull())?.hostAddress
             if (host != null) trySend(FoundController(r.serviceName, host, tls))
         }
         try {
@@ -65,7 +71,7 @@ fun discoverControllers(ctx: Context): Flow<FoundController> = callbackFlow {
     }
     awaitClose {
         listeners.forEach { runCatching { nsd.stopServiceDiscovery(it) } }
-        resolveExecutor.shutdownNow()
+        resolveExecutor.shutdownNow() // queued resolves are dropped; a waiting one returns on interrupt
     }
 }
 

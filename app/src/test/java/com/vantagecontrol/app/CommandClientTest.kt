@@ -30,8 +30,8 @@ class CommandClientTest {
             val line = c.readLine() ?: break
             val verb = line.substringBefore(' ')
             when {
-                verb == "LOGIN" -> if (loginOk) { authed = true; c.send("R:LOGIN SUCCESSFUL\r\n") } else c.send("R:ERROR:23 LOGIN\r\n")
-                !authed -> c.send("R:ERROR:21 $verb\r\n")
+                verb == "LOGIN" -> if (loginOk) { authed = true; c.send("R:LOGIN SUCCESSFUL\r\n") } else c.send("R:ERROR:23 Login Failed\r\n")
+                !authed -> c.send("R:ERROR:21 Login Required\r\n")
                 verb == "VERSION" -> c.send("R:VERSION 3.6.0.7\r\n")
                 verb == "GETLOAD" -> {
                     // Unsolicited status interleaved before the reply, as a busy controller does.
@@ -40,7 +40,18 @@ class CommandClientTest {
                 }
                 verb == "LOAD" -> c.send("R:LOAD ${line.substringAfter(' ')}\r\n")
                 verb == "SILENT" -> { /* never replies */ }
-                verb == "BAD" -> c.send("R:ERROR:7 BAD\r\n")
+                verb == "INVOKE" -> {
+                    val t = line.split(' ')
+                    when (t[2]) {
+                        // Older firmware: legacy reply verb, no method name.
+                        "Load.SetLevel" -> c.send("R:LOAD ${t[1]} ${t[3]}\r\n")
+                        "Blind.GetPosition" -> c.send("R:INVOKE ${t[1]} 42.000 Blind.GetPosition\r\n")
+                        else -> c.send("R:INVOKE ${t[1]} 0 ${t[2]}\r\n")
+                    }
+                }
+                // Answers GETLOAD late: the reply arrives only after the next command is sent.
+                verb == "SLOWLOAD" -> { Thread.sleep(400); c.send("R:GETLOAD ${line.split(' ')[1]} 11.000\r\n") }
+                verb == "BAD" -> c.send("R:ERROR:7 Invalid Object\r\n")
                 verb == "DROP" -> { c.socket.close(); break }
                 else -> c.send("R:$verb\r\n")
             }
@@ -152,5 +163,26 @@ class CommandClientTest {
 
     @Test fun passwordQuoting() {
         assertEquals("\"pa\"\"ss word\"", CommandClient.quote("pa\"ss word"))
+    }
+
+    @Test fun lateReplyIsNotTakenAsAnswerToTheNextCommand() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope, replyTimeoutMs = 200); c.connect()
+            // Sent as SLOWLOAD so the fake answers late, but awaited as a GETLOAD for object 1.
+            try { c.send("SLOWLOAD 1"); fail() } catch (e: VantageException) { }
+            // The late "R:GETLOAD 1 ..." arrives while we wait for object 2's reply; it must be ignored.
+            assertEquals("R:GETLOAD 2 50.000", c.send("GETLOAD 2", timeoutMs = 2_000))
+            c.close()
+        }
+    }
+
+    @Test fun invokeAcceptsLegacyReplyVerb() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope, replyTimeoutMs = 1_000); c.connect()
+            assertEquals("R:LOAD 20 50.0", c.send("INVOKE 20 Load.SetLevel 50.0"))
+            assertEquals("R:INVOKE 30 42.000 Blind.GetPosition", c.send("INVOKE 30 Blind.GetPosition"))
+            assertEquals("R:INVOKE 30 0 Blind.Open", c.send("INVOKE 30 Blind.Open"))
+            c.close()
+        }
     }
 }
