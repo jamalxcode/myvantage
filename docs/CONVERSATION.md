@@ -129,3 +129,17 @@ An independent reviewer compared the whole app with aiovantage. Each finding was
 - The launch window no longer flashes dark in light mode.
 
 The owner asked for a personal photo as the app icon and agreed to it being published. But a photo pasted into the chat can't be turned into a file, so it never became one, and the owner decided to keep the house icon.
+
+## 10. "Update the repo with the design conversation and specs"
+
+[SPEC.md](SPEC.md) was written as the single reference for how the app behaves. It covers:
+- the scope;
+- both controller protocols, message by message, with matching rules, timeouts and error codes;
+- the connection lifecycle;
+- caching and optimistic updates;
+- the UI;
+- data and security;
+- tests;
+- the release process.
+
+Every value in it was taken from the code, then checked against it. That check caught three wrong error-code descriptions in the first draft. The README links to it alongside this log and the lessons learned.

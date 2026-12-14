@@ -152,6 +152,7 @@ CI runs them before every release:
 
 ## Project docs
 
+- [docs/SPEC.md](docs/SPEC.md): the full specification. It covers scope, both controller protocols message by message, timeouts and limits, app behaviour, UI, data and security, tests, and the release process.
 - [docs/CONVERSATION.md](docs/CONVERSATION.md): how the app was built, request by request, with the decisions made along the way.
 - [docs/LESSONS-LEARNED.md](docs/LESSONS-LEARNED.md): what went wrong or surprised us, and what to do next time.
 - [tools/fake_vantage.py](tools/fake_vantage.py): a simulated controller for testing without the real one (see the lessons for how to use it).
