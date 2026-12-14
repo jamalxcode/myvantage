@@ -18,6 +18,8 @@ class ConfigClientTest {
         </return></GetFilterResults></IConfiguration>
     """.trimIndent() + "\n"
 
+    private val getFilterLines = java.util.Collections.synchronizedList(mutableListOf<String>())
+
     /** Answers like a real controller: login, one page of objects, then an empty page. */
     private fun controller(loginOk: Boolean = true) = FakeController { c ->
         var pages = 0
@@ -29,7 +31,7 @@ class ConfigClientTest {
                 line.contains("<OpenFilter>") ->
                     c.send("<IConfiguration><OpenFilter><return>7</return></OpenFilter></IConfiguration>\n")
                 line.contains("<GetFilterResults>") -> {
-                    assertTrue(line.contains("<hFilter>7</hFilter>"))
+                    getFilterLines += line
                     c.send(if (pages++ == 0) page1 else "<IConfiguration><GetFilterResults><return></return></GetFilterResults></IConfiguration>\n")
                 }
                 line.contains("<CloseFilter>") ->
@@ -47,6 +49,9 @@ class ConfigClientTest {
                 assertEquals("Fan & Light", objs[1].name) // entity decoded, control char removed
                 assertEquals(5, objs[0].areaVid)
                 assertEquals("High Voltage Relay", objs[1].fields["LoadType"])
+                // Same element order as aiovantage sends.
+                assertTrue(getFilterLines[0], getFilterLines[0].contains(
+                    "<call><hFilter>7</hFilter><Count>50</Count><WholeObject>true</WholeObject></call>"))
             }
         }
     }
@@ -172,6 +177,14 @@ class ConfigClientTest {
             } catch (e: VantageException) {
                 assertTrue("must not stop the app as a login problem", e !is LoginException)
             }
+        }
+    }
+
+    @Test fun closedClientNeverReconnects() = runBlocking {
+        controller().use { fake ->
+            val cfg = ConfigClient(settings(fake.port))
+            cfg.close()
+            try { cfg.fetchObjects(listOf("Load")); fail("expected VantageException") } catch (e: VantageException) { }
         }
     }
 }

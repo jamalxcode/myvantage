@@ -205,11 +205,18 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             launch { readInitialLevels(c, objects.values) }
 
             // Keepalive, like aiovantage: ECHO every 60s. The reader's 120s timeout catches dead links.
+            // If this firmware doesn't answer ECHO, switch to VERSION, which every firmware answers;
+            // otherwise a quiet house would hit the read timeout and reconnect every two minutes.
+            var keepalive = "ECHO"
             while (true) {
                 val lost = withTimeoutOrNull(60_000) { c.disconnected.await() }
                 if (lost != null) throw VantageException("Connection lost: ${lost.message ?: lost.javaClass.simpleName}")
-                // Waits for the reply so a late R:ECHO / R:ERROR can't be taken as another command's answer.
-                try { c.send("ECHO", timeoutMs = 5_000) } catch (e: VantageException) { }
+                // Waits for the reply so a late reply can't be taken as another command's answer.
+                val r = try { c.send(keepalive, timeoutMs = 5_000) } catch (e: VantageException) { null }
+                if (keepalive == "ECHO" && (r == null || r.startsWith("R:ERROR")) && c.isOpen) {
+                    appendLog("Controller didn't answer ECHO; using VERSION as keepalive")
+                    keepalive = "VERSION"
+                }
             }
         } finally {
             if (cmd === client) cmd = null
@@ -235,7 +242,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: Throwable) {
             Log.w(TAG, "Fetching $types failed", e)
             failure = failure ?: e
-            cfg.close() // reconnects on the next fetch
+            cfg.reset() // reconnects on the next fetch
             null
         }
 

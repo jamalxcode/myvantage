@@ -145,6 +145,9 @@ internal fun openSocket(host: String, port: Int, tls: Boolean, timeoutMs: Int = 
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(null, arrayOf(TrustAll), SecureRandom())
         val ssl = ctx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
+        // Older controller firmware may only speak TLS 1.0/1.1, which Android leaves disabled by
+        // default. Certificates aren't verified anyway (self-signed), so enable all the phone supports.
+        runCatching { ssl.enabledProtocols = ssl.supportedProtocols.filter { it.startsWith("TLS") }.toTypedArray() }
         ssl.soTimeout = timeoutMs
         ssl.startHandshake()
         return ssl
@@ -187,12 +190,15 @@ class ConfigClient(
     private val readTimeoutMs: Int = 30_000,
 ) : Closeable {
     @Volatile private var socket: Socket? = null
+    @Volatile private var closed = false
     private var input: InputStream? = null
     private var output: OutputStream? = null
 
     private fun ensureConnected() {
+        if (closed) throw VantageException("Config connection is closed")
         if (socket != null) return
         val sock = openSocket(s.host, s.configPort, s.useTls)
+        if (closed) { runCatching { sock.close() }; throw VantageException("Config connection is closed") }
         sock.soTimeout = readTimeoutMs
         socket = sock
         input = sock.getInputStream().buffered()
@@ -205,12 +211,12 @@ class ConfigClient(
             )
             val ok = Regex("<return>\\s*(true|false)\\s*</return>", RegexOption.IGNORE_CASE)
                 .find(resp)?.groupValues?.get(1)?.lowercase()
-            if (ok != "true") { close(); throw LoginException() }
+            if (ok != "true") { reset(); throw LoginException() }
         } else {
             // Same check aiovantage uses: GetSysInfo only answers with <SysInfo> when no login is needed.
             val resp = request("<IIntrospection><GetSysInfo><call></call></GetSysInfo></IIntrospection>\n", "</IIntrospection>")
             if (!resp.contains("<SysInfo", ignoreCase = true)) {
-                close()
+                reset()
                 throw LoginException("This controller requires a username and password")
             }
         }
@@ -226,7 +232,7 @@ class ConfigClient(
             // "\r\n"; the leftover newline just precedes the next reply, which is harmless.
             return inp.readUntil(terminator.toByteArray())
         } catch (e: Throwable) {
-            close() // the stream position is unknown now; never reuse it
+            reset() // the stream position is unknown now; never reuse it
             throw friendlyError(e, s.host, s.configPort)
         }
     }
@@ -252,8 +258,8 @@ class ConfigClient(
             while (true) {
                 if (++pages > 2_000) throw VantageException("Controller returned too many object pages")
                 val resp = rpc(
-                    "<GetFilterResults><call><Count>50</Count><WholeObject>true</WholeObject>" +
-                        "<hFilter>$handle</hFilter></call></GetFilterResults>",
+                    "<GetFilterResults><call><hFilter>$handle</hFilter><Count>50</Count>" +
+                        "<WholeObject>true</WholeObject></call></GetFilterResults>",
                 )
                 val batch = parseObjects(resp)
                 if (batch.isEmpty()) break
@@ -265,8 +271,14 @@ class ConfigClient(
         out.values.toList()
     }
 
-    /** Safe to call from any thread; unblocks a pending read. */
+    /** Closes for good. Safe to call from any thread; unblocks a pending read. */
     override fun close() {
+        closed = true
+        reset()
+    }
+
+    /** Drops the current connection; the next fetch opens a new one. */
+    fun reset() {
         val sock = socket
         socket = null
         input = null
@@ -350,10 +362,15 @@ class CommandClient(
     val isOpen: Boolean get() = socket != null && !disconnected.isCompleted
 
     suspend fun connect() {
-        val sock = withContext(Dispatchers.IO) { openSocket(s.host, s.commandPort, s.useTls) }
+        val sock = withContext(Dispatchers.IO) {
+            openSocket(s.host, s.commandPort, s.useTls).also {
+                // Stored before withContext returns: if the caller is cancelled now, close() still finds it.
+                socket = it
+                if (disconnected.isCompleted) { runCatching { it.close() }; throw VantageException("Closed") }
+            }
+        }
         // The keepalive gets a reply every 60s, so this much silence means the link is dead.
         sock.soTimeout = readTimeoutMs
-        socket = sock
         output = sock.getOutputStream()
         val input = sock.getInputStream().buffered()
         readerJob = scope.launch(Dispatchers.IO) {

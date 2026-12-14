@@ -69,7 +69,7 @@ Object types fetched (same lists as aiovantage):
 | Set a light group | `INVOKE <vid> Load.SetLevel <0-100>` | `R:INVOKE …`, or `R:LOAD <vid> …` on older firmware |
 | Blind | `INVOKE <vid> Blind.Open\|Close\|Stop` | `R:INVOKE <vid> <rcode> Blind.Open` |
 | Scene | `INVOKE <vid> Task.Start` | |
-| Keepalive | `ECHO` every 60 s; 120 s of silence = dead link | `R:ECHO` |
+| Keepalive | `ECHO` every 60 s (switches to `VERSION` if the firmware doesn't answer `ECHO`); 120 s of silence = dead link | `R:ECHO` |
 | Errors | | `R:ERROR:<code> <description>` (e.g. 20 = object offline, 21 = login required) |
 
 Single lights use the classic `LOAD`/`GETLOAD` commands, which work on every firmware generation. Blinds, groups and scenes use `INVOKE`, exactly as aiovantage does. Replies are matched to their command by verb and object id, including the legacy verbs older firmware uses for some `INVOKE` calls. A late reply to a timed-out command is therefore never taken as the answer to the next one.
@@ -78,7 +78,7 @@ On the config port, the app checks whether a login is required the same way aiov
 
 ### TLS
 
-Controllers ship self-signed certificates, so the app connects with TLS but **doesn't verify the certificate**. This matches aiovantage's default. Traffic is encrypted, but someone already on your LAN could in theory intercept it.
+Controllers ship self-signed certificates, so the app connects with TLS but **doesn't verify the certificate**. It enables every TLS version the phone supports, including 1.0/1.1, because older controller firmware may not speak anything newer. This matches aiovantage's default. Traffic is encrypted, but someone already on your LAN could in theory intercept it.
 
 ### App architecture
 
@@ -104,6 +104,7 @@ app/src/main/java/com/vantagecontrol/app/
 | Link dies silently (half-open TCP) | `ECHO` keepalive every 60 s; 120 s without data counts as a dead link, which triggers a reconnect. |
 | Stuck connect or TLS handshake | Every connect, handshake and read has a timeout, and sockets are closed on failure. |
 | TLS stops answering after it has worked | Auto mode stays on TLS for that controller, so a TLS outage never sends the password over plain TCP. |
+| Firmware doesn't answer the `ECHO` keepalive | Switches to `VERSION`, so a quiet house doesn't look like a dead link. |
 | Wrong password / login required | Stops retrying and says what's wrong (including the permissions hint) until settings change. |
 | One malformed object in the config | That object is skipped; the rest load. Characters XML doesn't allow are stripped. |
 | One category fails to load (e.g. blinds) | The others still load; the failed category comes from the saved list. |
