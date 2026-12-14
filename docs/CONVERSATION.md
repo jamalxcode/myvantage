@@ -128,4 +128,4 @@ An independent reviewer compared the whole app with aiovantage. Each finding was
 - It was renamed to "MyVantage", because "Vantage Control" was cut off in the launcher.
 - The launch window no longer flashes dark in light mode.
 
-The owner asked for a personal photo as the app icon. The repo is public, so that is on hold until they confirm the photo may be published there.
+The owner asked for a personal photo as the app icon and agreed to it being published. But a photo pasted into the chat can't be turned into a file, so it never became one, and the owner decided to keep the house icon.
