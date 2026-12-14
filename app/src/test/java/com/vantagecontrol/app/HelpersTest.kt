@@ -46,9 +46,20 @@ class FriendlyErrorTest {
         assertEquals(null, parseEnum("9", MODE_NAMES))
         assertEquals(null, parseEnum("Unknown", MODE_NAMES))
         assertEquals(1, parseEnum("Cooling", STATUS_NAMES))
-        assertEquals("23.000", invokeResult("R:INVOKE 42 23.000 Thermostat.GetIndoorTemperature", 42))
-        assertEquals(null, invokeResult("R:INVOKE 43 23.000 Thermostat.GetIndoorTemperature", 42))
-        assertEquals(null, invokeResult("R:ERROR:4 Invalid parameter", 42))
+        val m = "Thermostat.GetIndoorTemperature"
+        assertEquals("23.000", invokeResult("R:INVOKE 42 23.000 Thermostat.GetIndoorTemperature", 42, m))
+        assertEquals(null, invokeResult("R:INVOKE 43 23.000 Thermostat.GetIndoorTemperature", 42, m))
+        assertEquals(null, invokeResult("R:INVOKE 42 5.000 Thermostat.GetHeatSetPoint", 42, m))
+        assertEquals(null, invokeResult("R:ERROR:4 Invalid parameter", 42, m))
+        assertEquals("22.5", classicResult("R:GETTHERMTEMP 42 HEAT 22.5", 42))
+        assertEquals("COOL", classicResult("R:GETTHERMOP 42 COOL", 42))
+        assertEquals(null, classicResult("R:GETTHERMOP 7 COOL", 42))
+        assertEquals(23f, parseTemp("23.000"))
+        assertEquals(23.5f, parseTemp("23500")) // fixed-point form
+        assertEquals(null, parseTemp("-273.000"))
+        assertEquals(null, parseTemp("x"))
+        assertEquals(1, parseFan("ON")); assertEquals(0, parseFan("AUTO")); assertEquals(1, parseFan("1"))
+        assertEquals(null, parseFan("2"))
     }
 
     @Test fun thermostatChildTemperatureKeepsParentPosition() {

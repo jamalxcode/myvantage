@@ -79,10 +79,34 @@ internal val MODE_NAMES = listOf("Off", "Cool", "Heat", "Auto")
 internal val FAN_NAMES = listOf("Off", "On") // Off means "Auto": the fan runs only with heating/cooling
 internal val STATUS_NAMES = listOf("Off", "Cooling", "Heating", "Offline")
 
-/** "R:INVOKE <vid> <value> <Method>" -> value, or null if the reply isn't that. */
-internal fun invokeResult(reply: String, vid: Int): String? {
+/** "R:INVOKE <vid> <value> <method>" -> value, or null if the reply isn't that (for this object and method). */
+internal fun invokeResult(reply: String, vid: Int, method: String): String? {
     val t = reply.trim().split(Regex("\\s+"))
-    return if (t.size >= 4 && t[0] == "R:INVOKE" && t[1] == vid.toString()) t[2] else null
+    return if (t.size >= 4 && t[0] == "R:INVOKE" && t[1] == vid.toString() && t[3].equals(method, true)) t[2] else null
+}
+
+/** Classic "R:GETTHERMxx <vid> [type] <value>" -> value (the last field). */
+internal fun classicResult(reply: String, vid: Int): String? {
+    val t = reply.trim().split(Regex("\\s+"))
+    return if (t.size >= 3 && t[0].startsWith("R:GET") && t[1] == vid.toString()) t.last() else null
+}
+
+/**
+ * A temperature in °C. Accepts "23.000" and the fixed-point form "23000" some status messages use
+ * (aiovantage's DecimalConverter); rejects values no room or set point can have.
+ */
+internal fun parseTemp(v: String?): Float? {
+    val s = v?.trim() ?: return null
+    var f = s.toFloatOrNull() ?: return null
+    if ('.' !in s && kotlin.math.abs(f) >= 1000f) f /= 1000f
+    return f.takeIf { it in -50f..100f }
+}
+
+/** Fan mode: aiovantage's 0 Off (auto) / 1 On, or the classic AUTO / ON. */
+internal fun parseFan(v: String?): Int? = when (v?.trim()?.uppercase()) {
+    "ON", "1" -> 1
+    "AUTO", "OFF", "0" -> 0
+    else -> null
 }
 private val BLIND_TYPES = listOf(
     "QISBlind", "QubeBlind", "RelayBlind", "Somfy.RS-485_Shade_CHILD", "Somfy.URTSI_2_Shade_CHILD",
@@ -121,6 +145,11 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var cmd: CommandClient? = null
     /** Child Temperature objects of thermostats: temperature vid -> (thermostat vid, Parent position). */
     @Volatile private var tempChildren: Map<Int, Pair<Int, Int>> = emptyMap()
+    /**
+     * "vid:Method" for thermostat INVOKE methods this controller refused but whose classic command
+     * (GETTHERMTEMP, THERMOP, ...) worked; those go straight to the classic command next time.
+     */
+    private val useClassic: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private var session: Job? = null
     private var inForeground = false
     /** Wakes the reconnect backoff early (network came back, user tapped retry). */
@@ -213,6 +242,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         val s = ConnectionSettings(saved.host, saved.username, saved.password, useTls)
+        useClassic.clear()
         appendLog("Connecting to ${s.host} (${if (useTls) "TLS" else "plain"})")
 
         val cfg = ConfigClient(s)
@@ -226,7 +256,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             cfg.close()
             // Keep levels we already know so the UI doesn't flicker back to "—".
             val known = _devices.value
-            _devices.value = objects.mapValues { (vid, d) -> d.copy(level = known[vid]?.level) }
+            _devices.value = objects.mapValues { (vid, d) -> d.copy(level = known[vid]?.level, climate = known[vid]?.climate) }
             appendLog("Loaded ${objects.size} objects")
 
             _state.value = ConnState.Connecting("Connecting to host commands…")
@@ -313,13 +343,23 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         addCategory(Kind.CLIMATE, fetch(CLIMATE_TYPES)) { Device(it.vid, it.name, areaOf(it), Kind.CLIMATE, it.type) }
         // A thermostat's temperatures are also separate child objects; their S:TEMP updates are matched
         // through the parent (positions as in the Home Assistant integration: 1 indoor, 3 cool, 4 heat).
+        // Optional: without it the thermostat is still read by polling, so a failure here doesn't
+        // count as a partial configuration.
         val thermostatVids = result.values.filter { it.kind == Kind.CLIMATE }.map { it.vid }.toSet()
-        if (thermostatVids.isNotEmpty()) {
-            tempChildren = fetch(listOf("Temperature")).orEmpty().mapNotNull { o ->
+        tempChildren = if (thermostatVids.isEmpty()) emptyMap() else try {
+            cfg.fetchObjects(listOf("Temperature")).mapNotNull { o ->
                 val parent = o.fields["Parent"]?.toIntOrNull() ?: return@mapNotNull null
                 val pos = o.fields["Parent.Position"]?.toIntOrNull() ?: return@mapNotNull null
                 if (parent in thermostatVids && pos in setOf(1, 3, 4)) o.vid to (parent to pos) else null
             }.toMap()
+        } catch (e: LoginException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "Fetching thermostat sensors failed", e)
+            cfg.reset()
+            emptyMap()
         }
 
         val err = failure
@@ -359,21 +399,40 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         readAll(devices.filter { it.kind == Kind.BLIND && !it.type.contains("Group") }, { "INVOKE $it Blind.GetPosition" }, "R:INVOKE")
     }
 
-    /** Reads one thermostat. Each value is optional: a method the firmware lacks just stays unknown. */
+    /**
+     * Reads one thermostat. Each value is optional: a method the firmware lacks just stays unknown.
+     * If an INVOKE is refused, the classic command (GETTHERMTEMP etc.) is tried instead. If the
+     * controller stops answering, the rest is skipped so the command channel isn't held up.
+     */
     private suspend fun readClimate(c: CommandClient, vid: Int) {
-        suspend fun get(method: String): String? = try {
-            invokeResult(c.send("INVOKE $vid Thermostat.$method", timeoutMs = 3_000), vid)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            null
+        var silent = false
+        /** null = refused/unknown; throws nothing. Sets [silent] on a timeout. */
+        suspend fun ask(cmd: String, parse: (String) -> String?): String? {
+            if (silent) return null
+            return try {
+                val r = c.send(cmd, timeoutMs = 3_000)
+                if (r.startsWith("R:ERROR")) null else parse(r)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                silent = true
+                null
+            }
         }
-        val indoor = get("GetIndoorTemperature")?.toFloatOrNull()
-        val heat = get("GetHeatSetPoint")?.toFloatOrNull()
-        val cool = get("GetCoolSetPoint")?.toFloatOrNull()
-        val mode = parseEnum(get("GetOperationMode"), MODE_NAMES)
-        val fan = parseEnum(get("GetFanMode"), FAN_NAMES)
-        val status = parseEnum(get("GetStatus"), STATUS_NAMES)
+        suspend fun get(method: String, classic: String?): String? {
+            val key = "$vid:$method"
+            if (key !in useClassic) {
+                ask("INVOKE $vid Thermostat.$method") { invokeResult(it, vid, "Thermostat.$method") }?.let { return it }
+            }
+            if (classic == null) return null
+            return ask(classic) { classicResult(it, vid) }?.also { useClassic += key }
+        }
+        val indoor = parseTemp(get("GetIndoorTemperature", "GETTHERMTEMP $vid INDOOR"))
+        val heat = parseTemp(get("GetHeatSetPoint", "GETTHERMTEMP $vid HEAT"))
+        val cool = parseTemp(get("GetCoolSetPoint", "GETTHERMTEMP $vid COOL"))
+        val mode = parseEnum(get("GetOperationMode", "GETTHERMOP $vid"), MODE_NAMES)
+        val fan = parseFan(get("GetFanMode", "GETTHERMFAN $vid"))
+        val status = parseEnum(get("GetStatus", null), STATUS_NAMES)
         updateClimate(vid) {
             it.copy(
                 indoor = indoor ?: it.indoor, heat = heat ?: it.heat, cool = cool ?: it.cool,
@@ -415,13 +474,12 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             }
             // S:THERMFAN <vid> ON|AUTO
             "S:THERMFAN" -> t.getOrNull(1)?.toIntOrNull()?.let { vid ->
-                val fan = when (t.getOrNull(2)?.uppercase()) { "ON" -> 1; "AUTO", "OFF" -> 0; else -> null }
-                fan?.let { f -> updateClimate(vid) { it.copy(fan = f) } }
+                parseFan(t.getOrNull(2))?.let { f -> updateClimate(vid) { it.copy(fan = f) } }
             }
             // S:TEMP <temperature vid> <value>: a thermostat's child sensor or set point changed
             "S:TEMP" -> {
                 val (thermo, pos) = t.getOrNull(1)?.toIntOrNull()?.let { tempChildren[it] } ?: return
-                val v = t.getOrNull(2)?.toFloatOrNull() ?: return
+                val v = parseTemp(t.getOrNull(2)) ?: return
                 updateClimate(thermo) {
                     when (pos) { 1 -> it.copy(indoor = v); 3 -> it.copy(cool = v); else -> it.copy(heat = v) }
                 }
@@ -429,15 +487,20 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Sends a command; reports failures to the user and runs [onFail] (e.g. to undo an optimistic update). */
-    private fun command(c: String, onFail: () -> Unit = {}, onDone: suspend (CommandClient) -> Unit = {}) {
+    /** The live command connection, or null after telling the user and starting a reconnect. */
+    private fun liveClient(): CommandClient? {
         val client = cmd
         if (client == null || !client.isOpen || _state.value != ConnState.Connected) {
             notify("Not connected to the controller")
-            onFail()
             connect()
-            return
+            return null
         }
+        return client
+    }
+
+    /** Sends a command; reports failures to the user and runs [onFail] (e.g. to undo an optimistic update). */
+    private fun command(c: String, onFail: () -> Unit = {}) {
+        val client = liveClient() ?: run { onFail(); return }
         viewModelScope.launch {
             appendLog("> $c")
             try {
@@ -447,7 +510,6 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                     notify(describeCommandError(r))
                     onFail()
                 }
-                onDone(client)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -476,27 +538,64 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     fun runScene(vid: Int) = command("INVOKE $vid Task.Start")
 
     /** [mode] 0 Off, 1 Cool, 2 Heat, 3 Auto. */
-    fun setClimateMode(vid: Int, mode: Int) = climateCommand(vid, "SetOperationMode $mode") { it.copy(mode = mode) }
+    fun setClimateMode(vid: Int, mode: Int) {
+        if (mode !in MODE_NAMES.indices) return
+        climateCommand(vid, "SetOperationMode", "$mode", "THERMOP $vid ${MODE_NAMES[mode].uppercase()}") { it.copy(mode = mode) }
+    }
 
     /** [on] true: fan always on; false: auto. */
-    fun setFan(vid: Int, on: Boolean) = climateCommand(vid, "SetFanMode ${if (on) 1 else 0}") { it.copy(fan = if (on) 1 else 0) }
+    fun setFan(vid: Int, on: Boolean) = climateCommand(
+        vid, "SetFanMode", if (on) "1" else "0", "THERMFAN $vid ${if (on) "ON" else "AUTO"}",
+    ) { it.copy(fan = if (on) 1 else 0) }
 
     fun setSetPoint(vid: Int, heat: Boolean, celsius: Float) {
         val v = celsius.coerceIn(MIN_TEMP, MAX_TEMP)
-        val arg = String.format(Locale.US, "%.3f", v)
-        climateCommand(vid, if (heat) "SetHeatSetPoint $arg" else "SetCoolSetPoint $arg") {
-            if (heat) it.copy(heat = v) else it.copy(cool = v)
-        }
+        val which = if (heat) "HEAT" else "COOL"
+        climateCommand(
+            vid, if (heat) "SetHeatSetPoint" else "SetCoolSetPoint", String.format(Locale.US, "%.3f", v),
+            "THERMTEMP $vid $which ${String.format(Locale.US, "%.1f", v)}",
+        ) { if (heat) it.copy(heat = v) else it.copy(cool = v) }
     }
 
-    /** Optimistic update, undone if the controller refuses; then re-reads the thermostat. */
-    private fun climateCommand(vid: Int, call: String, change: (Climate) -> Climate) {
+    /**
+     * Optimistic update, undone if the controller refuses. Uses INVOKE Thermostat.<method> like
+     * aiovantage, falling back to the classic command if INVOKE is refused. Re-reads the thermostat
+     * shortly afterwards, because the controller may adjust things (e.g. the other set point).
+     */
+    private fun climateCommand(vid: Int, method: String, arg: String, classic: String, change: (Climate) -> Climate) {
         val before = _devices.value[vid]?.climate ?: Climate()
         val after = change(before)
+        val client = liveClient() ?: return
         updateClimate(vid) { change(it) }
-        command("INVOKE $vid Thermostat.$call", onFail = {
-            updateClimate(vid) { if (it == after) before else it }
-        }, onDone = { c -> readClimate(c, vid) })
+        val undo = { updateClimate(vid) { if (it == after) before else it } }
+        viewModelScope.launch {
+            suspend fun send(line: String): String {
+                appendLog("> $line")
+                return client.send(line).also { appendLog(it) }
+            }
+            try {
+                val key = "$vid:$method"
+                var r = if (key in useClassic) null else send("INVOKE $vid Thermostat.$method $arg")
+                if (r == null || r.startsWith("R:ERROR")) {
+                    val r2 = send(classic)
+                    if (!r2.startsWith("R:ERROR")) useClassic += key
+                    // Report the INVOKE error unless the classic command is the one in use.
+                    if (r == null || !r2.startsWith("R:ERROR")) r = r2
+                }
+                if (r.startsWith("R:ERROR")) {
+                    notify(describeCommandError(r))
+                    undo()
+                }
+                delay(1_500) // give the thermostat a moment before reading back
+                if (client.isOpen) readClimate(client, vid)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                appendLog("! ${e.message}")
+                notify("Command failed: ${e.message ?: e.javaClass.simpleName}")
+                undo()
+            }
+        }
     }
 
     fun raw(line: String) {

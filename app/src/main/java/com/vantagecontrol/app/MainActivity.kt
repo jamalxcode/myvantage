@@ -251,7 +251,7 @@ private fun ClimateCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
                 Column(Modifier.weight(1f)) {
                     Text(d.name, style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        when (c.status) { 1 -> "Cooling"; 2 -> "Heating"; 3 -> "Thermostat offline"; 0 -> "Idle"; else -> "Inside" },
+                        when (c.status) { 1 -> "Cooling"; 2 -> "Heating"; 3 -> "Thermostat offline"; 0 -> "Idle"; else -> "Room temperature" },
                         style = MaterialTheme.typography.labelSmall,
                     )
                 }
@@ -264,8 +264,9 @@ private fun ClimateCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
                         label = { Text(name) })
                 }
             }
-            SetPointRow("Heat to", c.heat, enabled) { vm.setSetPoint(d.vid, heat = true, celsius = it) }
-            SetPointRow("Cool to", c.cool, enabled) { vm.setSetPoint(d.vid, heat = false, celsius = it) }
+            // A heating-only (or cooling-only) unit reports just one set point; hide the other once we know.
+            if (c.heat != null || c.cool == null) SetPointRow("Heat to", c.heat, enabled) { vm.setSetPoint(d.vid, heat = true, celsius = it) }
+            if (c.cool != null || c.heat == null) SetPointRow("Cool to", c.cool, enabled) { vm.setSetPoint(d.vid, heat = false, celsius = it) }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Fan", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                 FilterChip(selected = c.fan == 0, enabled = enabled, onClick = { vm.setFan(d.vid, on = false) }, label = { Text("Auto") })

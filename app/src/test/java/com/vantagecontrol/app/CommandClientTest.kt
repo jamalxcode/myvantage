@@ -46,6 +46,9 @@ class CommandClientTest {
                         // Older firmware: legacy reply verb, no method name.
                         "Load.SetLevel" -> c.send("R:LOAD ${t[1]} ${t[3]}\r\n")
                         "Blind.GetPosition" -> c.send("R:INVOKE ${t[1]} 42.000 Blind.GetPosition\r\n")
+                        // Answers late, so the reply lands while the next INVOKE on the same object waits.
+                        "Thermostat.GetHeatSetPoint" -> { Thread.sleep(400); c.send("R:INVOKE ${t[1]} 5.000 Thermostat.GetHeatSetPoint\r\n") }
+                        "Thermostat.GetCoolSetPoint" -> { Thread.sleep(600); c.send("R:INVOKE ${t[1]} 25.000 Thermostat.GetCoolSetPoint\r\n") }
                         else -> c.send("R:INVOKE ${t[1]} 0 ${t[2]}\r\n")
                     }
                 }
@@ -182,6 +185,17 @@ class CommandClientTest {
             assertEquals("R:LOAD 20 50.0", c.send("INVOKE 20 Load.SetLevel 50.0"))
             assertEquals("R:INVOKE 30 42.000 Blind.GetPosition", c.send("INVOKE 30 Blind.GetPosition"))
             assertEquals("R:INVOKE 30 0 Blind.Open", c.send("INVOKE 30 Blind.Open"))
+            c.close()
+        }
+    }
+
+    @Test fun lateInvokeReplyForAnotherMethodIsIgnored() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope, replyTimeoutMs = 200); c.connect()
+            try { c.send("INVOKE 50 Thermostat.GetHeatSetPoint"); fail() } catch (e: VantageException) { }
+            // The late heat set point reply (same object, other method) must not answer this one.
+            assertEquals("R:INVOKE 50 25.000 Thermostat.GetCoolSetPoint",
+                c.send("INVOKE 50 Thermostat.GetCoolSetPoint", timeoutMs = 2_000))
             c.close()
         }
     }

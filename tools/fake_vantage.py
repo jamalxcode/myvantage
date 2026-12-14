@@ -7,6 +7,7 @@ objects), and pushes S:LOAD / S:BLIND / S:THERMOP / S:THERMFAN / S:TEMP on chang
 Usage:  python3 tools/fake_vantage.py [logfile] [--tls] [--no-echo]
   --tls      also serve TLS on 2010/3010; needs cert.pem + key.pem next to this file:
              openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 30 -subj /CN=InFusion
+  --classic-thermo  refuse INVOKE Thermostat.*; only the classic GETTHERMTEMP/THERMOP/... work
   --no-echo  don't answer ECHO, like firmware that lacks it (tests the VERSION keepalive)
 From the Android emulator the host machine is 10.0.2.2."""
 import re, socketserver, threading, time, sys
@@ -118,6 +119,8 @@ class Host(socketserver.StreamRequestHandler):
                         r(f"R:LOAD {vid} {float(t[3]):.3f}")   # legacy reply, as older firmware sends
                         for lv in (10, 11):
                             levels[lv] = float(t[3]); broadcast(f"S:LOAD {lv} {float(t[3]):.3f}\r\n")
+                    elif vid == 50 and t[2].startswith("Thermostat.") and "--classic-thermo" in sys.argv:
+                        r("R:ERROR:6 Syntax Error")   # firmware without the Thermostat INVOKE interface
                     elif vid == 50 and t[2].startswith("Thermostat."):
                         m = t[2].split(".", 1)[1]
                         gets = {"GetIndoorTemperature": "indoor", "GetHeatSetPoint": "heat", "GetCoolSetPoint": "cool",
@@ -138,6 +141,20 @@ class Host(socketserver.StreamRequestHandler):
                             broadcast(f"S:THERMFAN 50 {'ON' if t[3] == '1' else 'AUTO'}\r\n")
                         else: r("R:ERROR:4 Invalid parameter")
                     else: r(f"R:ERROR:7 Invalid Object")
+                elif v in ("GETTHERMTEMP", "GETTHERMOP", "GETTHERMFAN", "THERMTEMP", "THERMOP", "THERMFAN") and t[1] == "50":
+                    # Classic thermostat commands (aiovantage's old host-command notes).
+                    if v == "GETTHERMTEMP": r(f"R:GETTHERMTEMP 50 {t[2].upper()} {thermo[t[2].lower()]:.3f}")
+                    elif v == "GETTHERMOP": r(f"R:GETTHERMOP 50 {thermo['mode'].upper()}")
+                    elif v == "GETTHERMFAN": r(f"R:GETTHERMFAN 50 {'ON' if thermo['fan'] == 'On' else 'AUTO'}")
+                    elif v == "THERMTEMP":
+                        key = t[2].lower(); thermo[key] = float(t[3]); r(f"R:THERMTEMP 50 {t[2]} {t[3]}")
+                        broadcast(f"S:TEMP {TEMP_CHILD[key][0]} {thermo[key]:.3f}\r\n")
+                    elif v == "THERMOP":
+                        thermo["mode"] = t[2].capitalize(); r(f"R:THERMOP 50 {t[2]}")
+                        broadcast(f"S:THERMOP 50 {t[2]}\r\n")
+                    else:
+                        thermo["fan"] = "On" if t[2] == "ON" else "Off"; r(f"R:THERMFAN 50 {t[2]}")
+                        broadcast(f"S:THERMFAN 50 {t[2]}\r\n")
                 elif v == "VERSION": r("R:VERSION 3.6.0.7")
                 else: r(f"R:ERROR:6 Syntax Error")
         finally:

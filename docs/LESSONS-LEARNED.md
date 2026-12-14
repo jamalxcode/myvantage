@@ -9,7 +9,7 @@
 
    Rule: for every command and reply, find the line in aiovantage that sends or parses it, plus its test, and cite it in a comment.
 
-2. **Match replies by verb *and* object id, and drop late replies.** Otherwise a reply that arrives after a timeout is taken as the answer to the next command.
+2. **Match replies by verb, object id *and* method, and drop late replies.** Otherwise a reply that arrives after a timeout is taken as the answer to the next command. Matching by object id alone wasn't enough: thermostat reads send several `INVOKE`s to the same object, so the method name has to match too.
 
 3. **Don't rely on one keepalive command.** If the firmware ignores `ECHO`, a quiet house looks like a dead link. Fall back to a command every firmware answers (`VERSION`).
 
@@ -17,35 +17,43 @@
 
 5. **Old controllers mean old TLS and self-signed certificates.** Enable every TLS version the phone supports. Once TLS has worked for a host, never silently fall back to plain text: that would be a downgrade.
 
+6. **When a newer interface may be missing, keep the classic command as a fallback.** Search the reference's *git history*, not just its current code. aiovantage's deleted host-command notes listed `GETTHERMTEMP` / `THERMOP` / `THERMTEMP` / `THERMFAN`, which current code no longer mentions. Remember per object and method which form works, so the fallback costs nothing after the first try.
+
 ## Robustness
 
-6. **Blocking socket reads ignore coroutine cancellation.** Close the socket to unblock them. Store the socket *before* the connect call returns, so a cancel at that moment can't leak it.
-7. **"Closed" must mean closed.** Keep an internal `reset()` (drop and reconnect later) separate from `close()` (never reconnect).
-8. **Fail per category, not all at once.** One failing object type shouldn't lose the rest: fall back to the cached list for that category.
-9. **Use optimistic UI with careful rollback.** Undo only if the value is still the optimistic one, so a real status update that arrived in between isn't overwritten.
-10. **Keep the password out of saved UI state.** Android's saved-state bundles aren't encrypted.
+7. **Blocking socket reads ignore coroutine cancellation.** Close the socket to unblock them. Store the socket *before* the connect call returns, so a cancel at that moment can't leak it.
+8. **"Closed" must mean closed.** Keep an internal `reset()` (drop and reconnect later) separate from `close()` (never reconnect).
+9. **Fail per category, not all at once.** One failing object type shouldn't lose the rest: fall back to the cached list for that category.
+10. **Use optimistic UI with careful rollback.** Undo only if the value is still the optimistic one, so a real status update that arrived in between isn't overwritten.
+11. **Keep the password out of saved UI state.** Android's saved-state bundles aren't encrypted.
+
+12. **Polls must not starve the user.** Commands share one connection, so a background read that waits for timeouts delays every tap. Stop a poll at its first timeout.
+13. **Don't read a change back instantly.** Give the device a moment, or the old value briefly reappears.
+14. **Keep all known state across reconnects,** not just some of it. Thermostat values were dropped while light levels were kept.
 
 ## Testing
 
-11. **A fake controller pays for itself many times over.**
+15. **Prove a test catches the bug.** Remove the fix and watch the test fail before trusting it.
+
+16. **A fake controller pays for itself many times over.**
     - [`tools/fake_vantage.py`](../tools/fake_vantage.py) let us test the whole app in an emulator: login failures, paging, dropped links, reconnects, TLS, missing `ECHO` and thermostats.
     - Add each new device type to it *before* writing the app code, with replies modelled on aiovantage's comments.
-12. **Unit-test the protocol over real sockets.** The JVM tests use a scripted server, which catches framing, timeout and ordering bugs that mocks would hide.
-13. **Have a reviewer read the code without seeing your conclusions.** The independent review found real bugs that two passes by the author had missed.
-14. **A simulator is not the device.** Lights, shutters and curtains were confirmed only when the owner tried the real controller, and that test immediately showed the next gap (HVAC). Ship early, and ask for a Console-tab screenshot whenever something misbehaves.
+17. **Unit-test the protocol over real sockets.** The JVM tests use a scripted server, which catches framing, timeout and ordering bugs that mocks would hide.
+18. **Have a reviewer read the code without seeing your conclusions.** The independent review found real bugs that two passes by the author had missed.
+19. **A simulator is not the device.** Lights, shutters and curtains were confirmed only when the owner tried the real controller, and that test immediately showed the next gap (HVAC). Ship early, and ask for a Console-tab screenshot whenever something misbehaves.
 
 ## Process and tooling
 
-15. **Plan CI around flaky infrastructure.**
+20. **Plan CI around flaky infrastructure.**
     - The `android-actions/setup-android` step broke on an obsolete SDK package, so we use the runner's preinstalled SDK instead.
     - Maven Central sometimes rate-limits (HTTP 429), so re-run before debugging.
     - Bump GitHub Actions versions when deprecation warnings appear.
-16. **Make releases idempotent and safe.**
+21. **Make releases idempotent and safe.**
     - Release only from `main`.
     - Fail if the signing secrets are missing; never publish a debug-signed APK as "latest".
     - Let a re-run re-upload its assets.
-17. **Never put personal details in commands or URLs.** Commit with git's configured identity instead of passing an email on the command line.
-18. **UI automation:** on-screen keyboards hide buttons. Press Back to close the keyboard first, then tap by coordinates when the accessibility dump can't see an element.
+22. **Never put personal details in commands or URLs.** Commit with git's configured identity instead of passing an email on the command line.
+23. **UI automation:** on-screen keyboards hide buttons. Press Back to close the keyboard first, then tap by coordinates when the accessibility dump can't see an element.
 
 ## Next time / ideas
 

@@ -79,10 +79,11 @@ Object types fetched (same lists as aiovantage):
 | Thermostat mode | `INVOKE <vid> Thermostat.SetOperationMode <0 Off\|1 Cool\|2 Heat\|3 Auto>` | |
 | Set point | `INVOKE <vid> Thermostat.SetHeatSetPoint <°C>` / `SetCoolSetPoint` | |
 | Fan | `INVOKE <vid> Thermostat.SetFanMode <0 Auto\|1 On>` | |
+| Thermostat fallback (if the controller refuses an `INVOKE`) | `GETTHERMTEMP <vid> INDOOR\|HEAT\|COOL`, `GETTHERMOP <vid>`, `GETTHERMFAN <vid>`, `THERMTEMP <vid> HEAT\|COOL <°C>`, `THERMOP <vid> OFF\|COOL\|HEAT\|AUTO`, `THERMFAN <vid> ON\|AUTO` | The classic thermostat commands from aiovantage's host-command notes. Once one works, the app keeps using it for that thermostat and method. |
 | Keepalive | `ECHO` every 60 s (switches to `VERSION` if the firmware doesn't answer `ECHO`); 120 s of silence = dead link | `R:ECHO` |
 | Errors | | `R:ERROR:<code> <description>` (e.g. 20 = object offline, 21 = login required) |
 
-Single lights use the classic `LOAD`/`GETLOAD` commands, which work on every firmware generation. Blinds, groups and scenes use `INVOKE`, exactly as aiovantage does. Replies are matched to their command by verb and object id, including the legacy verbs older firmware uses for some `INVOKE` calls. A late reply to a timed-out command is therefore never taken as the answer to the next one.
+Single lights use the classic `LOAD`/`GETLOAD` commands, which work on every firmware generation. Blinds, groups and scenes use `INVOKE`, exactly as aiovantage does. Replies are matched to their command by verb, object id and (for `INVOKE`) method name, including the legacy verbs older firmware uses for some `INVOKE` calls. A late reply to a timed-out command is therefore never taken as the answer to the next one.
 
 On the config port, the app checks whether a login is required the same way aiovantage does (`IIntrospection.GetSysInfo`).
 

@@ -418,9 +418,16 @@ class CommandClient(
         val r = line.substring(2).split(' ')
         // Older firmware answers some INVOKE calls with a legacy verb (aiovantage's _LEGACY_REPLIES).
         val accepted = if (verb == "INVOKE") setOfNotNull("INVOKE", LEGACY_REPLIES[c.getOrNull(2)]) else setOf(verb)
-        if (r[0].uppercase() !in accepted) return false
+        val rVerb = r[0].uppercase()
+        if (rVerb !in accepted) return false
         // These replies echo the object id; compare it when both sides have one.
-        return verb !in ID_VERBS || c.size < 2 || r.size < 2 || r[1] == c[1]
+        if (verb in ID_VERBS && c.size >= 2 && r.size >= 2 && r[1] != c[1]) return false
+        // "R:INVOKE <vid> <result> <method> ..." also names the method: without this check a late reply to
+        // a timed-out Thermostat.GetHeatSetPoint could be taken as the answer to GetCoolSetPoint.
+        if (rVerb == "INVOKE" && c.size >= 3 && r.size >= 4 && !r[3].equals(c[2], ignoreCase = true)) return false
+        // "GETTHERMTEMP <vid> INDOOR|HEAT|COOL": compare the reading type when the reply repeats it.
+        if (verb == "GETTHERMTEMP" && c.size >= 3 && r.size >= 4 && !r[2].equals(c[2], ignoreCase = true)) return false
+        return true
     }
 
     private suspend fun write(line: String) = withContext(Dispatchers.IO) {
@@ -473,7 +480,10 @@ class CommandClient(
             "Task.GetState" to "GETTASK",
         )
         /** Commands whose reply repeats the object id as its first argument. */
-        private val ID_VERBS = setOf("LOAD", "GETLOAD", "BLIND", "GETBLIND", "INVOKE", "TASK", "RAMPLOAD")
+        private val ID_VERBS = setOf(
+            "LOAD", "GETLOAD", "BLIND", "GETBLIND", "INVOKE", "TASK", "RAMPLOAD",
+            "THERMOP", "GETTHERMOP", "THERMFAN", "GETTHERMFAN", "THERMTEMP", "GETTHERMTEMP", "GETTEMP",
+        )
         fun quote(v: String) = "\"" + v.replace("\"", "\"\"") + "\""
 
         /** A newline inside a command would let it inject a second command. */

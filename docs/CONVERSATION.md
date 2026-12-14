@@ -92,4 +92,20 @@ The thermostat is a Vantage **CC-STAT**, identified from the owner's photos. The
   - A refused change is rolled back.
 - **New Climate tab.** Tested against the fake controller, set up to match the owner's thermostat: 23 °C inside, heat 5°, cool 25°. Not yet confirmed on the real unit.
 
-The owner then asked for the repo, README, this conversation log and the lessons learned to be updated. That is this commit.
+The owner then asked for the repo, README, this conversation log and the lessons learned to be updated (v1.0.8).
+
+## 8. "Review it, especially the HVAC part" (v1.0.9)
+
+A focused review of the thermostat code found:
+- **Replies matched to the wrong method.** A late reply to a timed-out `INVOKE` could be taken as the answer to a *different method on the same object*. Thermostat reads send six `INVOKE`s in a row to one object, so a slow heat-set-point reply could show up as the cool set point. Replies are now also matched by method name. A unit test reproduces the bug and fails without the fix.
+- **Values blanked on reconnect.** Every reconnect blanked the thermostat values until the next read.
+- **Silent thermostat could block commands.** An unresponsive thermostat could hold up the command channel for up to 18 s per poll, delaying taps on lights. Reading now stops at the first timeout.
+- **Change read back too soon.** After a change, the thermostat was read back immediately and could show the old value for 30 s. The app now waits 1.5 s.
+- **Unnecessary "partial configuration" warning.** A failure to list the thermostat's child sensors showed "couldn't read the full configuration". It's optional, so the warning is gone.
+- **No fallback for older firmware.** If the controller doesn't support the newer `INVOKE Thermostat.*` interface, the app now falls back to the classic `GETTHERMTEMP` / `THERMOP` / `THERMTEMP` / `THERMFAN` commands, found in aiovantage's history. This mirrors how lights use the classic `LOAD` command.
+- **Small fixes:**
+  - temperatures in fixed-point form ("23000") are accepted, and impossible values rejected;
+  - heating-only thermostats hide the cool row;
+  - the label reads "Room temperature" when heating/cooling activity is unknown.
+
+Tested in the emulator in both modes: the newer interface, and a controller that refuses it and only answers classic commands.
