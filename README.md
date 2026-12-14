@@ -16,10 +16,13 @@ adb install -r VantageControl.apk
 
 Needs Android 8.0 (API 26) or newer.
 
+<img src="docs/climate-tab.png" alt="Climate tab" width="280" align="right">
+
 ## Features
 
 - **Lights**: on/off switch and a brightness slider for dimmers; on/off only for relays. Light groups get On/Off buttons.
 - **Blinds**: open / stop / close, with position shown when the controller reports it.
+- **Climate**: Vantage thermostats (e.g. the CC-STAT wall thermostat) and HVAC zones. Shows the room temperature and whether it's heating or cooling, and lets you change the mode (Off / Cool / Heat / Auto), the heat and cool set points (0.5° steps) and the fan (Auto / On).
 - **Scenes**: run any Vantage *Task* with one tap.
 - **Live status**: keypad presses and other changes show up instantly.
 - Everything is grouped by **area**, with search.
@@ -50,13 +53,15 @@ Vantage's own apps need controller firmware 4.x, but a 3.x controller still has 
 | **ACI / Config** | 2001 / 2010 | XML RPC | Listing objects: areas, loads, blinds, tasks |
 | **Host Commands** | 3001 / 3010 | Line-based text | Control and live status |
 
-**Config (ACI) flow:** `ILogin.Login`, then `IConfiguration.OpenFilter` (by object type). `GetFilterResults` is called repeatedly (50 per page, whole objects) until it comes back empty, then `CloseFilter`. Objects are parsed with `XmlPullParser`. The fields used are `VID`, `Name`/`DName`, `Area` and `LoadType`.
+**Config (ACI) flow:** `ILogin.Login`, then `IConfiguration.OpenFilter` (by object type). `GetFilterResults` is called repeatedly (50 per page, whole objects) until it comes back empty, then `CloseFilter`. Objects are parsed one at a time with a SAX parser, so a malformed object is skipped instead of failing the whole page. The fields used are `VID`, `Name`/`DName`, `Area`, `LoadType` and `Parent` (with its `Position` attribute).
 
 Object types fetched (same lists as aiovantage):
 - Areas: `Area`
 - Lights: `Load`, `LoadGroup`
 - Blinds: `QISBlind`, `QubeBlind`, `RelayBlind`, `Somfy.RS-485_Shade_CHILD`, `Somfy.URTSI_2_Shade_CHILD`, `BlindGroup`, `Somfy.RS-485_Group_CHILD`, `Somfy.URTSI_2_Group_CHILD`
 - Scenes: `Task`
+- Climate: `Thermostat`, `Vantage.Generic_HVAC_RS485_Zone_CHILD`, `Vantage.Generic_HVAC_RS485_Zone_without_FanSpeed_CHILD`, `Vantage.HVAC-IU-Zone_CHILD`, `Vantage.VirtualThermostat_PORT`
+- Thermostat sensors: `Temperature` objects whose `Parent` is a thermostat. The parent position says which reading it is: 1 = indoor, 3 = cool set point, 4 = heat set point (same as the Home Assistant integration).
 
 **Host command flow:**
 
@@ -69,6 +74,11 @@ Object types fetched (same lists as aiovantage):
 | Set a light group | `INVOKE <vid> Load.SetLevel <0-100>` | `R:INVOKE …`, or `R:LOAD <vid> …` on older firmware |
 | Blind | `INVOKE <vid> Blind.Open\|Close\|Stop` | `R:INVOKE <vid> <rcode> Blind.Open` |
 | Scene | `INVOKE <vid> Task.Start` | |
+| Thermostat status | `STATUS THERMOP`, `STATUS THERMFAN`, `STATUS TEMP` | `S:THERMOP <vid> OFF\|COOL\|HEAT\|AUTO`, `S:THERMFAN <vid> ON\|AUTO`, `S:TEMP <child vid> <°C>` |
+| Read a thermostat (on connect, after each change, every 30 s) | `INVOKE <vid> Thermostat.GetIndoorTemperature` (also `GetHeatSetPoint`, `GetCoolSetPoint`, `GetOperationMode`, `GetFanMode`, `GetStatus`) | `R:INVOKE <vid> <value> Thermostat.Get…`. Values are °C, and modes are a number or a name. |
+| Thermostat mode | `INVOKE <vid> Thermostat.SetOperationMode <0 Off\|1 Cool\|2 Heat\|3 Auto>` | |
+| Set point | `INVOKE <vid> Thermostat.SetHeatSetPoint <°C>` / `SetCoolSetPoint` | |
+| Fan | `INVOKE <vid> Thermostat.SetFanMode <0 Auto\|1 On>` | |
 | Keepalive | `ECHO` every 60 s (switches to `VERSION` if the firmware doesn't answer `ECHO`); 120 s of silence = dead link | `R:ECHO` |
 | Errors | | `R:ERROR:<code> <description>` (e.g. 20 = object offline, 21 = login required) |
 
@@ -131,10 +141,18 @@ CI runs them before every release:
 
 ### Known limitations / not yet tested
 
-- Not yet tested against a real controller (tested against a simulated one). If something doesn't respond, check the Console tab for `R:ERROR` replies.
+- **Confirmed on a real controller** (InFusion, firmware 3.6.0.7): lights, shutters and curtains.
+- **Thermostats** were added afterwards and so far are tested only against the simulated controller. If something doesn't respond, check the Console tab for `R:ERROR` replies.
+- Temperatures are shown in °C (Vantage works in Celsius internally).
 - Blind position reporting may vary by blind type (e.g. some Somfy children).
 - `targetSdk` is 35. Raising it to 37+ turns on Android 17's local network protection, and the app would then have to request `ACCESS_LOCAL_NETWORK`.
-- Not yet supported: thermostats, RGB / color-temperature loads, sensors, keypad buttons, GMem variables. aiovantage covers all of these and is the reference for adding them.
+- Not yet supported: fan speeds on HVAC gateway zones, RGB / color-temperature loads, sensors, keypad buttons, GMem variables. aiovantage covers all of these and is the reference for adding them.
+
+## Project docs
+
+- [docs/CONVERSATION.md](docs/CONVERSATION.md): how the app was built, request by request, with the decisions made along the way.
+- [docs/LESSONS-LEARNED.md](docs/LESSONS-LEARNED.md): what went wrong or surprised us, and what to do next time.
+- [tools/fake_vantage.py](tools/fake_vantage.py): a simulated controller for testing without the real one (see the lessons for how to use it).
 
 ## Building
 

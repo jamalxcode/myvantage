@@ -15,6 +15,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -26,7 +27,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
-enum class Kind { LIGHT, BLIND, SCENE }
+enum class Kind { LIGHT, BLIND, SCENE, CLIMATE }
+
+/**
+ * Thermostat state, in °C (Vantage works in Celsius). Enum values follow aiovantage:
+ * mode 0 Off, 1 Cool, 2 Heat, 3 Auto; fan 0 Auto, 1 On; status 0 Idle, 1 Cooling, 2 Heating, 3 Offline.
+ */
+data class Climate(
+    val indoor: Float? = null,
+    val heat: Float? = null,
+    val cool: Float? = null,
+    val mode: Int? = null,
+    val fan: Int? = null,
+    val status: Int? = null,
+)
 
 data class Device(
     val vid: Int,
@@ -36,6 +50,7 @@ data class Device(
     val type: String,
     val isRelay: Boolean = false,
     val level: Float? = null, // 0..100 for loads / blind position
+    val climate: Climate? = null,
 )
 
 sealed interface ConnState {
@@ -47,6 +62,28 @@ sealed interface ConnState {
 }
 
 private val LOAD_TYPES = listOf("Load", "LoadGroup")
+/** Same set as aiovantage's thermostats controller: wall thermostats and HVAC gateway zones. */
+private val CLIMATE_TYPES = listOf(
+    "Thermostat", "Vantage.Generic_HVAC_RS485_Zone_CHILD", "Vantage.Generic_HVAC_RS485_Zone_without_FanSpeed_CHILD",
+    "Vantage.HVAC-IU-Zone_CHILD", "Vantage.VirtualThermostat_PORT",
+)
+
+/** Parses a reply value that may be a number ("2") or a name ("Heat"), as aiovantage accepts both. */
+internal fun parseEnum(v: String?, names: List<String>): Int? {
+    val s = v?.trim() ?: return null
+    s.toIntOrNull()?.let { return it.takeIf { it in names.indices } }
+    return names.indexOfFirst { it.equals(s, ignoreCase = true) }.takeIf { it >= 0 }
+}
+
+internal val MODE_NAMES = listOf("Off", "Cool", "Heat", "Auto")
+internal val FAN_NAMES = listOf("Off", "On") // Off means "Auto": the fan runs only with heating/cooling
+internal val STATUS_NAMES = listOf("Off", "Cooling", "Heating", "Offline")
+
+/** "R:INVOKE <vid> <value> <Method>" -> value, or null if the reply isn't that. */
+internal fun invokeResult(reply: String, vid: Int): String? {
+    val t = reply.trim().split(Regex("\\s+"))
+    return if (t.size >= 4 && t[0] == "R:INVOKE" && t[1] == vid.toString()) t[2] else null
+}
 private val BLIND_TYPES = listOf(
     "QISBlind", "QubeBlind", "RelayBlind", "Somfy.RS-485_Shade_CHILD", "Somfy.URTSI_2_Shade_CHILD",
     "BlindGroup", "Somfy.RS-485_Group_CHILD", "Somfy.URTSI_2_Group_CHILD",
@@ -82,6 +119,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     val messages: Flow<String> = _messages.receiveAsFlow()
 
     @Volatile private var cmd: CommandClient? = null
+    /** Child Temperature objects of thermostats: temperature vid -> (thermostat vid, Parent position). */
+    @Volatile private var tempChildren: Map<Int, Pair<Int, Int>> = emptyMap()
     private var session: Job? = null
     private var inForeground = false
     /** Wakes the reconnect backoff early (network came back, user tapped retry). */
@@ -196,13 +235,22 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             launch { c.events.collect { handleEvent(it) } }
             c.connect()
             cmd = c
-            for (cat in listOf("LOAD", "BLIND")) {
+            // THERMOP/THERMFAN/TEMP: thermostat mode, fan and temperatures (aiovantage category statuses).
+            for (cat in listOf("LOAD", "BLIND", "THERMOP", "THERMFAN", "TEMP")) {
                 val r = c.send("STATUS $cat")
                 if (r.startsWith("R:ERROR")) appendLog("! STATUS $cat: ${describeCommandError(r)}")
             }
             _state.value = ConnState.Connected
             onConnected()
             launch { readInitialLevels(c, objects.values) }
+            val thermostats = objects.values.filter { it.kind == Kind.CLIMATE }
+            // Heating/cooling status has no status event, so thermostats are also re-read periodically.
+            if (thermostats.isNotEmpty()) launch {
+                while (true) {
+                    for (t in thermostats) if (c.isOpen) readClimate(c, t.vid)
+                    delay(30_000)
+                }
+            }
 
             // Keepalive, like aiovantage: ECHO every 60s. The reader's 120s timeout catches dead links.
             // If this firmware doesn't answer ECHO, switch to VERSION, which every firmware answers;
@@ -262,6 +310,17 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         }
         addCategory(Kind.BLIND, fetch(BLIND_TYPES)) { Device(it.vid, it.name, areaOf(it), Kind.BLIND, it.type) }
         addCategory(Kind.SCENE, fetch(listOf("Task"))) { Device(it.vid, it.name, areaOf(it), Kind.SCENE, it.type) }
+        addCategory(Kind.CLIMATE, fetch(CLIMATE_TYPES)) { Device(it.vid, it.name, areaOf(it), Kind.CLIMATE, it.type) }
+        // A thermostat's temperatures are also separate child objects; their S:TEMP updates are matched
+        // through the parent (positions as in the Home Assistant integration: 1 indoor, 3 cool, 4 heat).
+        val thermostatVids = result.values.filter { it.kind == Kind.CLIMATE }.map { it.vid }.toSet()
+        if (thermostatVids.isNotEmpty()) {
+            tempChildren = fetch(listOf("Temperature")).orEmpty().mapNotNull { o ->
+                val parent = o.fields["Parent"]?.toIntOrNull() ?: return@mapNotNull null
+                val pos = o.fields["Parent.Position"]?.toIntOrNull() ?: return@mapNotNull null
+                if (parent in thermostatVids && pos in setOf(1, 3, 4)) o.vid to (parent to pos) else null
+            }.toMap()
+        }
 
         val err = failure
         when {
@@ -300,6 +359,36 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         readAll(devices.filter { it.kind == Kind.BLIND && !it.type.contains("Group") }, { "INVOKE $it Blind.GetPosition" }, "R:INVOKE")
     }
 
+    /** Reads one thermostat. Each value is optional: a method the firmware lacks just stays unknown. */
+    private suspend fun readClimate(c: CommandClient, vid: Int) {
+        suspend fun get(method: String): String? = try {
+            invokeResult(c.send("INVOKE $vid Thermostat.$method", timeoutMs = 3_000), vid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+        val indoor = get("GetIndoorTemperature")?.toFloatOrNull()
+        val heat = get("GetHeatSetPoint")?.toFloatOrNull()
+        val cool = get("GetCoolSetPoint")?.toFloatOrNull()
+        val mode = parseEnum(get("GetOperationMode"), MODE_NAMES)
+        val fan = parseEnum(get("GetFanMode"), FAN_NAMES)
+        val status = parseEnum(get("GetStatus"), STATUS_NAMES)
+        updateClimate(vid) {
+            it.copy(
+                indoor = indoor ?: it.indoor, heat = heat ?: it.heat, cool = cool ?: it.cool,
+                mode = mode ?: it.mode, fan = fan ?: it.fan, status = status ?: it.status,
+            )
+        }
+    }
+
+    private fun updateClimate(vid: Int, f: (Climate) -> Climate) {
+        _devices.update { m ->
+            val d = m[vid]?.takeIf { it.kind == Kind.CLIMATE } ?: return@update m
+            m + (vid to d.copy(climate = f(d.climate ?: Climate())))
+        }
+    }
+
     private fun setLevel(vid: Int?, level: Float?) {
         if (vid == null || level == null || level.isNaN()) return
         val v = level.coerceIn(0f, 100f)
@@ -320,11 +409,28 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         val t = line.split(' ')
         when (t.getOrNull(0)) {
             "S:LOAD", "S:BLIND" -> setLevel(t.getOrNull(1)?.toIntOrNull(), t.getOrNull(2)?.toFloatOrNull())
+            // S:THERMOP <vid> OFF|COOL|HEAT|AUTO
+            "S:THERMOP" -> t.getOrNull(1)?.toIntOrNull()?.let { vid ->
+                parseEnum(t.getOrNull(2), MODE_NAMES)?.let { m -> updateClimate(vid) { it.copy(mode = m) } }
+            }
+            // S:THERMFAN <vid> ON|AUTO
+            "S:THERMFAN" -> t.getOrNull(1)?.toIntOrNull()?.let { vid ->
+                val fan = when (t.getOrNull(2)?.uppercase()) { "ON" -> 1; "AUTO", "OFF" -> 0; else -> null }
+                fan?.let { f -> updateClimate(vid) { it.copy(fan = f) } }
+            }
+            // S:TEMP <temperature vid> <value>: a thermostat's child sensor or set point changed
+            "S:TEMP" -> {
+                val (thermo, pos) = t.getOrNull(1)?.toIntOrNull()?.let { tempChildren[it] } ?: return
+                val v = t.getOrNull(2)?.toFloatOrNull() ?: return
+                updateClimate(thermo) {
+                    when (pos) { 1 -> it.copy(indoor = v); 3 -> it.copy(cool = v); else -> it.copy(heat = v) }
+                }
+            }
         }
     }
 
     /** Sends a command; reports failures to the user and runs [onFail] (e.g. to undo an optimistic update). */
-    private fun command(c: String, onFail: () -> Unit = {}) {
+    private fun command(c: String, onFail: () -> Unit = {}, onDone: suspend (CommandClient) -> Unit = {}) {
         val client = cmd
         if (client == null || !client.isOpen || _state.value != ConnState.Connected) {
             notify("Not connected to the controller")
@@ -341,6 +447,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                     notify(describeCommandError(r))
                     onFail()
                 }
+                onDone(client)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -368,6 +475,30 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     fun blind(vid: Int, action: String) = command("INVOKE $vid Blind.$action")
     fun runScene(vid: Int) = command("INVOKE $vid Task.Start")
 
+    /** [mode] 0 Off, 1 Cool, 2 Heat, 3 Auto. */
+    fun setClimateMode(vid: Int, mode: Int) = climateCommand(vid, "SetOperationMode $mode") { it.copy(mode = mode) }
+
+    /** [on] true: fan always on; false: auto. */
+    fun setFan(vid: Int, on: Boolean) = climateCommand(vid, "SetFanMode ${if (on) 1 else 0}") { it.copy(fan = if (on) 1 else 0) }
+
+    fun setSetPoint(vid: Int, heat: Boolean, celsius: Float) {
+        val v = celsius.coerceIn(MIN_TEMP, MAX_TEMP)
+        val arg = String.format(Locale.US, "%.3f", v)
+        climateCommand(vid, if (heat) "SetHeatSetPoint $arg" else "SetCoolSetPoint $arg") {
+            if (heat) it.copy(heat = v) else it.copy(cool = v)
+        }
+    }
+
+    /** Optimistic update, undone if the controller refuses; then re-reads the thermostat. */
+    private fun climateCommand(vid: Int, call: String, change: (Climate) -> Climate) {
+        val before = _devices.value[vid]?.climate ?: Climate()
+        val after = change(before)
+        updateClimate(vid) { change(it) }
+        command("INVOKE $vid Thermostat.$call", onFail = {
+            updateClimate(vid) { if (it == after) before else it }
+        }, onDone = { c -> readClimate(c, vid) })
+    }
+
     fun raw(line: String) {
         val l = line.trim()
         if (l.isEmpty()) return
@@ -382,5 +513,10 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         cmd?.close()
     }
 
-    private companion object { const val TAG = "VantageVM" }
+    companion object {
+        private const val TAG = "VantageVM"
+        /** Set point range, as in the Home Assistant integration. */
+        const val MIN_TEMP = 5f
+        const val MAX_TEMP = 40f
+    }
 }

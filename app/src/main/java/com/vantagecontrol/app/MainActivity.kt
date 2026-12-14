@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab(val label: String) { Lights("Lights"), Blinds("Blinds"), Scenes("Scenes"), Console("Console") }
+private enum class Tab(val label: String) { Lights("Lights"), Blinds("Blinds"), Climate("Climate"), Scenes("Scenes"), Console("Console") }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -106,6 +106,7 @@ fun App(vm: VantageViewModel = viewModel()) {
                                 when (t) {
                                     Tab.Lights -> Icons.Default.Lightbulb
                                     Tab.Blinds -> Icons.Default.Blinds
+                                    Tab.Climate -> Icons.Default.Thermostat
                                     Tab.Scenes -> Icons.Default.AutoAwesome
                                     Tab.Console -> Icons.Default.Terminal
                                 }, null,
@@ -130,7 +131,7 @@ fun App(vm: VantageViewModel = viewModel()) {
                         if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Clear, "Clear") }
                     },
                 )
-                val kind = when (tab) { Tab.Lights -> Kind.LIGHT; Tab.Blinds -> Kind.BLIND; else -> Kind.SCENE }
+                val kind = when (tab) { Tab.Lights -> Kind.LIGHT; Tab.Blinds -> Kind.BLIND; Tab.Climate -> Kind.CLIMATE; else -> Kind.SCENE }
                 val list = remember(devices, kind, query) {
                     devices.values.filter {
                         it.kind == kind && (query.isBlank() || it.name.contains(query, true) || it.area.contains(query, true))
@@ -142,6 +143,7 @@ fun App(vm: VantageViewModel = viewModel()) {
                             when {
                                 query.isNotBlank() -> "No matches"
                                 state is ConnState.Connecting -> "Loading…"
+                                kind == Kind.CLIMATE -> "No thermostats in the controller's configuration"
                                 else -> "Nothing here"
                             },
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -160,6 +162,7 @@ fun App(vm: VantageViewModel = viewModel()) {
                                     Kind.LIGHT -> LightCard(d, connected, vm)
                                     Kind.BLIND -> BlindCard(d, connected, vm)
                                     Kind.SCENE -> SceneCard(d, connected, vm)
+                                    Kind.CLIMATE -> ClimateCard(d, connected, vm)
                                 }
                             }
                         }
@@ -233,6 +236,60 @@ private fun BlindCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
             IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Stop") }) { Icon(Icons.Default.Stop, "Stop") }
             IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Close") }) { Icon(Icons.Default.KeyboardArrowDown, "Close") }
         }
+    }
+}
+
+private fun fmtTemp(v: Float?) = v?.let { String.format(java.util.Locale.US, "%.1f°", it) } ?: "—"
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ClimateCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
+    val c = d.climate ?: Climate()
+    ElevatedCard(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(d.name, style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        when (c.status) { 1 -> "Cooling"; 2 -> "Heating"; 3 -> "Thermostat offline"; 0 -> "Idle"; else -> "Inside" },
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                Text(c.indoor?.let { String.format(java.util.Locale.US, "%.1f°C", it) } ?: "—",
+                    style = MaterialTheme.typography.headlineMedium)
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MODE_NAMES.forEachIndexed { i, name ->
+                    FilterChip(selected = c.mode == i, enabled = enabled, onClick = { vm.setClimateMode(d.vid, i) },
+                        label = { Text(name) })
+                }
+            }
+            SetPointRow("Heat to", c.heat, enabled) { vm.setSetPoint(d.vid, heat = true, celsius = it) }
+            SetPointRow("Cool to", c.cool, enabled) { vm.setSetPoint(d.vid, heat = false, celsius = it) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Fan", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                FilterChip(selected = c.fan == 0, enabled = enabled, onClick = { vm.setFan(d.vid, on = false) }, label = { Text("Auto") })
+                FilterChip(selected = c.fan == 1, enabled = enabled, onClick = { vm.setFan(d.vid, on = true) }, label = { Text("On") })
+            }
+        }
+    }
+}
+
+/** −/+ in 0.5° steps. Taps are collected for a moment and sent as one change. */
+@Composable
+private fun SetPointRow(label: String, value: Float?, enabled: Boolean, onSet: (Float) -> Unit) {
+    var pending by remember { mutableStateOf<Float?>(null) }
+    LaunchedEffect(pending) { pending?.let { delay(700); onSet(it); pending = null } }
+    val shown = pending ?: value
+    fun step(by: Float) {
+        val base = shown ?: return
+        pending = (Math.round((base + by) * 2) / 2f).coerceIn(VantageViewModel.MIN_TEMP, VantageViewModel.MAX_TEMP)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        IconButton(enabled = enabled && shown != null, onClick = { step(-0.5f) }) { Icon(Icons.Default.Remove, "Lower $label") }
+        Text(fmtTemp(shown), style = MaterialTheme.typography.titleMedium, modifier = Modifier.widthIn(min = 56.dp))
+        IconButton(enabled = enabled && shown != null, onClick = { step(0.5f) }) { Icon(Icons.Default.Add, "Raise $label") }
     }
 }
 

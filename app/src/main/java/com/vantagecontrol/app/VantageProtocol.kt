@@ -316,7 +316,12 @@ class ConfigClient(
                             type = qName
                             attrs.getValue("VID")?.trim()?.toIntOrNull()?.let { vid = it }
                         }
-                        3 -> { field = qName; text.setLength(0) }
+                        3 -> {
+                            field = qName
+                            text.setLength(0)
+                            // Keeps attributes such as <Parent Position="1">, stored as "Parent.Position".
+                            for (i in 0 until attrs.length) fields["$qName.${attrs.getQName(i)}"] = attrs.getValue(i).trim()
+                        }
                     }
                 }
 

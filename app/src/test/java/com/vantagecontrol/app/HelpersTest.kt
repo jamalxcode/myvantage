@@ -38,4 +38,24 @@ class FriendlyErrorTest {
         val raw = java.io.IOException("x".repeat(200))
         assertEquals("Network error with h:1 (IOException)", friendlyError(raw, "h", 1).message)
     }
+
+    @Test fun thermostatValues() {
+        assertEquals(2, parseEnum("Heat", MODE_NAMES))
+        assertEquals(2, parseEnum("2", MODE_NAMES))
+        assertEquals(3, parseEnum("AUTO", MODE_NAMES))
+        assertEquals(null, parseEnum("9", MODE_NAMES))
+        assertEquals(null, parseEnum("Unknown", MODE_NAMES))
+        assertEquals(1, parseEnum("Cooling", STATUS_NAMES))
+        assertEquals("23.000", invokeResult("R:INVOKE 42 23.000 Thermostat.GetIndoorTemperature", 42))
+        assertEquals(null, invokeResult("R:INVOKE 43 23.000 Thermostat.GetIndoorTemperature", 42))
+        assertEquals(null, invokeResult("R:ERROR:4 Invalid parameter", 42))
+    }
+
+    @Test fun thermostatChildTemperatureKeepsParentPosition() {
+        val xml = """<GetFilterResults><return><Object VID="51"><Temperature VID="51"><Name>Heat</Name>""" +
+            """<Parent Position="4">50</Parent></Temperature></Object></return></GetFilterResults>"""
+        val o = ConfigClient.parseObjects(xml).single()
+        assertEquals("50", o.fields["Parent"])
+        assertEquals("4", o.fields["Parent.Position"])
+    }
 }

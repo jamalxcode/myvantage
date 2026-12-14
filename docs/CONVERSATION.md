@@ -1,0 +1,95 @@
+# How MyVantage was built
+
+This app was built in one conversation between the owner and Claude (Claude Code). This file records what was asked, what was decided and why, and what each release changed. For the protocol details, see the [README](../README.md). For mistakes and what we learned from them, see [LESSONS-LEARNED.md](LESSONS-LEARNED.md).
+
+## 1. The ask
+
+> Control my Vantage system from my own Android app. If anything isn't known, research it; if there's a decision to make, use best practice. I expect an APK at the end.
+
+**Starting facts**
+- The home has a Vantage InFusion controller on firmware **3.6.0.7**. Vantage's own apps need 4.x.
+- The references given were [aiovantage](https://github.com/loopj/aiovantage), [home-assistant-vantage](https://github.com/loopj/home-assistant-vantage), and a note that 3.x works with the Home Assistant integration over the local network.
+
+**Decisions**
+- **Native Kotlin and Jetpack Compose, talking straight to the controller.** No Home Assistant, server or cloud in between. aiovantage is the protocol reference: its object types, commands, reply formats and error codes were re-implemented rather than guessed.
+- **Two controller services**, as aiovantage uses them:
+  - the XML "ACI" config service, to list areas, loads, blinds and tasks;
+  - the line-based host-command service, for control and live status.
+- **Single lights** use `LOAD` / `GETLOAD`, which every firmware supports. **Groups, blinds and scenes** use `INVOKE`.
+- **TLS on Auto** (try 2010/3010, then fall back to 2001/3001). Certificates aren't checked, because controllers use self-signed ones; aiovantage does the same.
+- **Credentials** go in EncryptedSharedPreferences and are excluded from backups.
+- **Sessions run only while the app is visible**, which saves battery and avoids stale sockets.
+- **targetSdk 35.** Android 17's local-network permission only applies from targetSdk 37.
+
+The tools weren't installed on the Mac, so the JDK, Android SDK and an emulator were set up from scratch. A Python **fake controller** was written so the app could be tested end to end without the real hardware.
+
+## 2. "Review it for any bugs or issues"
+
+A first review pass found and fixed protocol and lifecycle bugs before anything was published.
+
+## 3. "Save it to the repo with a README… download link for the latest APK"
+
+**What was set up**
+- The repo [jamalxcode/myvantage](https://github.com/jamalxcode/myvantage).
+- A GitHub Actions workflow. On every push to `main` it runs the tests, builds a **signed** release APK and publishes release `v1.0.<run>`.
+- The README link `releases/latest/download/VantageControl.apk`, which therefore always points at the newest build.
+
+**Signing**
+- A release keystore was created locally and stored as repo secrets.
+- Every build uses the same key, so updates install over each other.
+- CI refuses to publish an unsigned release.
+
+## 4. "Make it robust and fault tolerant" (v1.0.5)
+
+- Automatic reconnect with backoff (1–30 s), woken early when the network comes back.
+- Bad credentials stop the retrying and show a clear message.
+- Keepalive: `ECHO` every 60 s, and 120 s of silence counts as a dead link.
+- The device list is cached, so the app opens instantly and still works for browsing offline.
+- Each config category is fetched separately, so one failure doesn't lose everything else.
+- Optimistic UI with rollback when a command fails.
+- Readable messages for controller error codes and socket errors.
+
+**Mid-step input:** a Gemini conversation the owner shared. From it we took:
+- the non-admin user permissions (Read State, Write State, Read Config);
+- **mDNS "Find controllers"**;
+- the advice to give the controller a fixed IP.
+
+## 5. "Review for missed bugs and issues" (v1.0.6)
+
+An independent reviewer read the code without seeing our conclusions. Its findings were checked and fixed:
+- **Replies:** legacy replies to `INVOKE` (`R:LOAD` for `Load.SetLevel`); blinds moved to `INVOKE Blind.*`.
+- **Crashes and lost messages:** a discovery crash on interrupt; snackbar messages that were dropped.
+- **Security:**
+  - TLS is pinned once it has worked, so an outage can't downgrade the connection to plain text;
+  - the password no longer goes into the saved UI state;
+  - IPv6 `[addr]:port` addresses are parsed.
+- **CI:** releases only from `main`; reruns re-upload the release instead of failing.
+
+## 6. "Review the code again: is it working? Is it functional?" (v1.0.7)
+
+A fresh full read found:
+- **Config request order:** the config request's XML fields were in a different order from aiovantage's.
+- **ECHO keepalive:** firmware that doesn't answer `ECHO` would cause a reconnect every 2 minutes. The app now switches to `VERSION`.
+- **TLS 1.0/1.1:** turned on for older firmware.
+- **Socket leak:** a socket could leak when a session was cancelled mid-connect.
+- **Closed config client:** a closed config client could reconnect.
+
+The fake controller gained TLS (self-signed) and "no ECHO" modes to test these.
+
+## 7. First real-world test: "HVAC not detected. Everything else works: lights, shutters, curtains"
+
+This was the first confirmation on the real controller (3.6.0.7): **lights, shutters and curtains all work.**
+
+The thermostat is a Vantage **CC-STAT**, identified from the owner's photos. Thermostats weren't supported yet; that was listed as a known limitation. Support was added following aiovantage and the Home Assistant climate entity:
+
+- **Discovery:** the app fetches `Thermostat` and the HVAC-gateway zone types, plus each thermostat's child `Temperature` objects. The parent position says which reading a child is: 1 = indoor, 3 = cool set point, 4 = heat set point.
+- **Live updates:**
+  - `STATUS THERMOP` / `THERMFAN` / `TEMP` give live changes;
+  - `INVOKE <vid> Thermostat.Get…` reads every value on connect, after each change, and every 30 s.
+  - The heating/cooling activity has no status event, which is why the app polls.
+- **Controls:** mode (Off / Cool / Heat / Auto), heat and cool set points in 0.5 °C steps, and fan (Auto / On).
+  - Rapid taps on − / + are merged into one command.
+  - A refused change is rolled back.
+- **New Climate tab.** Tested against the fake controller, set up to match the owner's thermostat: 23 °C inside, heat 5°, cool 25°. Not yet confirmed on the real unit.
+
+The owner then asked for the repo, README, this conversation log and the lessons learned to be updated. That is this commit.
