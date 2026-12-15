@@ -257,17 +257,22 @@ App visible ──► Session loop ──► [TLS mode] ──► Host commands:
                     │                                 │
                     │      keepalive every 60 s; thermostat poll every 30 s
                     │                                 │
-              backoff 1→2→4…30 s ◄── error / connection lost
+              backoff 1→2→4…15 s ◄── error / connection lost
 App hidden ──► session cancelled, sockets closed, state Idle
 ```
 - **Only while visible.** Sessions run only while the app is visible (`ProcessLifecycleOwner`). Going to the background closes the sockets.
-- **Backoff:** retries wait 1 s, doubling to at most 30 s, and reset after a session reaches Connected.
+- **Backoff:** retries wait 1 s, doubling to at most 15 s.
 - **No network:** when `ConnectivityManager.activeNetwork` is null the loop shows *No network connection* and waits for the network callback (re-checking every 30 s) instead of attempting.
 - **Backoff reset:** only after a session stayed connected for 30 s, so a link that drops right after connecting keeps backing off.
 - **Commands survive a reconnect** (`sendReliably`): with no live connection a command waits up to 20 s for one. `NotSentException` (nothing went out) is always resent on the new connection. On `NoReplyException` a 4 s `VERSION` checks the link; if that fails the client is closed (reconnect) and idempotent commands (levels, blinds, thermostat) are sent again, at most twice. `Task.Start` and console commands are never resent.
 - **Priority:** background sends (level reads, thermostat polls, keepalive) never queue on the command lock; they take it only when it's free and no user command is waiting.
 - **DNS:** host names are looked up with a 10 s limit (the system lookup has none). IPv4 addresses are tried first, up to 3 addresses.
 - **Config fetch:** after two categories fail, the rest use the saved list.
+- **Liveness:** `CommandClient.lastReceivedMs` is updated by every line received. A keepalive or command without a reply counts as a miss only if nothing at all arrived since it was sent.
+- **Network change:** the old socket is closed at once, but the new session starts 2 s after the last change, so a flapping network doesn't strand a connection on the controller for every blip.
+- **Watchdog:** an attempt that hasn't reached Connected after 120 s (240 s with no saved device list) is abandoned and a new one starts.
+- **Status lines:** each is handled in its own try/catch; a line over 1 MB ends the connection.
+- **Hang-up at login:** if the controller closes the connection before answering LOGIN, the error says it may be out of connection slots.
 - **The last error stays on screen while retrying** (`Connecting.lastError`), with a *Retry now* button, until a session connects or the user changes something. An attempt over the internet can take 20 s, and the error state itself only lasts for the backoff pause, so otherwise the reason would flash by.
 - **Config port unreachable:** if the device-list port can't be opened at all (`ConfigPortUnreachableException`), loading stops at once instead of timing out once per object type, and the error says to forward that port (typically 2010).
 - **Home Wi-Fi without a home address (RemoteVantage):** if the remote address fails while on Wi-Fi and no home address is set, the error adds that many routers can't reach their own internet address from inside, so the home address should be entered too. A retry tap or a network change wakes the wait early.

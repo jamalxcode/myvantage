@@ -394,3 +394,24 @@ Review of the connection code found these weak spots, all fixed in v1.0.27:
 - Wi-Fi and mobile data off: "No network connection…" at once; reconnected 2 s after the network came back.
 - 54 unit tests; the new priority test fails when the old queueing is put back.
 
+## 23. "Retest again, I want max robustness"
+
+The fake controller gained fault modes (`--drop-after`, `--latency`, `--junk`, `--max-conns`, `--idle-timeout`) and RemoteVantage was put through each on the emulator:
+
+| Test | Result before fixing | After |
+|---|---|---|
+| Controller restarted after 10 s down | Connected 2 s after it came back | same |
+| Link drops 5 s after every login | Kept backing off, no hammering; but up to 30 s to notice it was healthy again (16 s here) | Retries at most 15 s apart |
+| Junk lines (blank, unknown, garbage bytes) mixed into replies, 10 quick toggles | All 10 delivered, final state right, no reconnect, no crash | same |
+| 2 s per reply | Stable | same |
+| 8 s per reply | Wrongly declared dead after a minute: keepalive replies were queued behind slow reads | Any data received counts as alive: stable for 3 min, 1 login, tap delivered |
+| Controller frozen (regression check) | — | Noticed in 35 s, recovered 2 s after |
+| 10 fast background/foreground cycles, controller without ECHO, 2-connection limit | No leaks, never over the limit, switched to VERSION | same |
+| Network off/on 5 times in 15 s, 2-connection limit | Stranded connections filled the controller's slots: never reconnected, error "Socket closed" | Waits 2 s for the network to settle (fewer stranded connections); error explains the controller may be out of connection slots; reconnects by itself once the controller frees them (30 s with a 45 s idle cleanup) |
+| Same, 4-connection limit | — | Reconnected 4 s after the flapping stopped |
+| MyVantage smoke test | — | Set up and connected |
+
+Also added: a 2-minute connecting watchdog, a 1 MB limit on a status line, and each status line handled on its own so one odd line can't end the session. 57 unit tests.
+
+**Limit that remains:** a connection from a phone that suddenly lost its network stays open on the controller until the controller notices. If the controller allows few connections, that can block a reconnect for a while; the app explains it and keeps trying.
+

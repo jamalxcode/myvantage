@@ -540,6 +540,13 @@ class CommandClient(
 
     val isOpen: Boolean get() = socket != null && !disconnected.isCompleted
 
+    /**
+     * When the controller last sent anything (ms, monotonic). A slow link answers late but keeps
+     * sending; a dead one sends nothing. Liveness checks use this, not just whether one reply came in time.
+     */
+    @Volatile var lastReceivedMs: Long = nowMs()
+        private set
+
     suspend fun connect() {
         val sock = withContext(Dispatchers.IO) {
             openSocket(s.host, s.commandPort, s.useTls, s.connectTimeoutMs, s.pins).also {
@@ -555,7 +562,9 @@ class CommandClient(
         readerJob = scope.launch(Dispatchers.IO) {
             val cause: Throwable = try {
                 while (true) {
-                    val line = input.readUntil(NL).trim()
+                    // Status lines are short; a megabyte without a newline is a broken stream, not a reply.
+                    val line = input.readUntil(NL, limit = 1 shl 20).trim()
+                    lastReceivedMs = nowMs()
                     if (line.isEmpty()) continue
                     if (line.startsWith("R:")) {
                         val p = pending
@@ -575,6 +584,20 @@ class CommandClient(
             pending?.second?.completeExceptionally(cause)
             runCatching { sock.close() }
         }
+        try {
+            login()
+        } catch (e: VantageException) {
+            if (e is LoginException) throw e
+            val why = if (disconnected.isCompleted) disconnected.getCompleted() else null
+            if (why is ClosedByControllerException) throw VantageException(
+                "The controller hung up as soon as the app connected. It may have reached its limit of open " +
+                    "connections, for example ones left over after a phone lost its network; it frees them after " +
+                    "a while. The app keeps trying.", e)
+            throw e
+        }
+    }
+
+    private suspend fun login() {
         if (s.username.isNotEmpty()) {
             val r = send("LOGIN ${quote(s.username)} ${quote(s.password)}")
             // 23 = login failed, 21 = login required. Other errors (e.g. a controller still booting) are retried.
@@ -628,7 +651,9 @@ class CommandClient(
             out.write("$line\n".toByteArray(Charsets.UTF_8))
             out.flush()
         } catch (e: IOException) {
-            throw friendlyError(e, s.host, s.commandPort)
+            // The reader saw why first (e.g. the controller hung up): that's the useful reason, not "Socket closed".
+            val why = if (disconnected.isCompleted) disconnected.getCompleted() else null
+            throw (why as? VantageException) ?: friendlyError(e, s.host, s.commandPort)
         }
     }
 
@@ -746,6 +771,9 @@ fun detectTls(
         .filter { (f, _) -> f.get().getOrDefault(false) }.map { it.second }
     throw VantageException(unreachableMessage(host, tlsPort, plainPort, reason, open), tlsError)
 }
+
+/** Monotonic milliseconds (not affected by clock changes). */
+internal fun nowMs(): Long = System.nanoTime() / 1_000_000
 
 /** Runs a blocking network call on its own thread (not a shared pool, which may have one thread). */
 private fun <T> inThread(block: () -> T): CompletableFuture<Result<T>> {

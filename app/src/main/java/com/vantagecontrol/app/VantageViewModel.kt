@@ -207,6 +207,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var network: Network? = null
     /** Bumped on every default-network change, so a session that was still choosing its route notices. */
     @Volatile private var networkGen = 0
+    /** Pending reconnect after a network change (main thread only). */
+    private var netRestart: Job? = null
     /** True once the network has been lost, so the next onAvailable counts as a change. */
     @Volatile private var lostNetwork = false
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -219,9 +221,19 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 lostNetwork = false
                 networkGen++
                 cmd?.close()
-                // Start over at once on the new network: the session may be mid-login or reading the
-                // configuration on the old one, and a fresh session also resets the backoff.
-                viewModelScope.launch(Dispatchers.Main) { if (session?.isActive == true) connect(force = true, user = false) }
+                // Start over on the new network: the session may be mid-login or reading the configuration
+                // on the old one, and a fresh session also resets the backoff. Waits 2 s for the network to
+                // settle first: when it flaps, every connection opened in between is stranded on the
+                // controller's side (it never hears it was closed) and can use up its connection slots.
+                viewModelScope.launch(Dispatchers.Main) {
+                    netRestart?.cancel()
+                    netRestart = launch {
+                        delay(2_000)
+                        if (session?.isActive == true) connect(force = true, user = false)
+                        kick.trySend(Unit)
+                    }
+                }
+                return
             }
             kick.trySend(Unit)
         }
@@ -410,7 +422,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             if (connectedAt > 0 && System.currentTimeMillis() - connectedAt >= 30_000) backoff = 1_000L
             kick.tryReceive() // ignore wake-ups sent while the session was running
             withTimeoutOrNull(backoff) { kick.receive() }
-            backoff = (backoff * 2).coerceAtMost(30_000)
+            // At most 15 s between attempts: a controller that comes back is found again quickly.
+            backoff = (backoff * 2).coerceAtMost(15_000)
         }
     }
 
@@ -419,6 +432,13 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         _route.value = null
         val gen = networkGen
         fun checkNetwork() { if (networkGen != gen) throw VantageException("Network changed; reconnecting") }
+        // Last line of defence: every step has its own timeout, but if connecting still takes this long
+        // something unforeseen is stuck, so the attempt is abandoned and a fresh one starts.
+        val watchdog = launch {
+            delay(if (_devices.value.isEmpty()) 240_000 else 120_000)
+            throw VantageException("Connecting took too long; starting over")
+        }
+        fun markConnected() { watchdog.cancel(); onConnected() }
         val route = pickRoute(saved)
         checkNetwork()
         val useTls = route.tls
@@ -445,7 +465,12 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             val c = if (route.away) CommandClient(s, this, readTimeoutMs = 90_000, replyTimeoutMs = 15_000)
                 else CommandClient(s, this)
             client = c
-            launch { c.events.collect { handleEvent(it) } }
+            launch {
+                c.events.collect { line ->
+                    // An odd status line must never end the session (that would reconnect in a loop).
+                    try { handleEvent(line) } catch (e: Exception) { Log.w(TAG, "Ignored status line: $line", e) }
+                }
+            }
             c.connect()
             cmd = c
             _hasPins.value = store.hasPins()
@@ -474,12 +499,12 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 val all = refreshConfig()
                 retryError = null
                 _state.value = ConnState.Connected
-                onConnected()
+                markConnected()
                 launch { readInitialLevels(c, all) }
             } else {
                 retryError = null
                 _state.value = ConnState.Connected
-                onConnected()
+                markConnected()
                 launch {
                     readInitialLevels(c, cached)
                 }
@@ -522,6 +547,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 val lost = withTimeoutOrNull(wait) { c.disconnected.await() }
                 if (lost != null) throw VantageException("Connection lost: ${lost.message ?: lost.javaClass.simpleName}")
                 // Waits for the reply so a late reply can't be taken as another command's answer.
+                val sentAt = nowMs()
                 val r = try {
                     c.send(keepalive, timeoutMs = if (route.away) 10_000 else 5_000, background = true)
                 } catch (e: NoReplyException) {
@@ -530,6 +556,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                     continue // the connection just closed: the check at the top of the loop reports it
                 }
                 when {
+                    // No reply in time, but the controller sent something meanwhile: a slow link, not a dead one.
+                    r == null && c.lastReceivedMs >= sentAt -> misses = 0
                     r == null -> {
                         misses++
                         if (misses >= 2) {
@@ -767,6 +795,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         live()?.let { return it }
         connect()
         if (blocked || !inForeground) return null
+        notify("Reconnecting… the command will be sent once connected")
         return withTimeoutOrNull(waitMs) {
             while (true) {
                 live()?.let { return@withTimeoutOrNull it }
@@ -781,9 +810,14 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
      * After a command got no reply: checks the connection with a quick VERSION. If that isn't answered
      * either, the link is dead, so it's closed at once and the session reconnects.
      */
-    private suspend fun linkAlive(client: CommandClient): Boolean {
+    private suspend fun linkAlive(client: CommandClient, since: Long): Boolean {
         if (!client.isOpen) return false
-        val ok = try { client.send("VERSION", timeoutMs = 4_000) ; true } catch (e: VantageException) { false }
+        if (client.lastReceivedMs >= since) return true // data kept coming: slow, not dead
+        val ok = try {
+            client.send("VERSION", timeoutMs = 4_000); true
+        } catch (e: NoReplyException) {
+            client.lastReceivedMs >= since
+        } catch (e: VantageException) { false }
         if (!ok) { appendLog("! No reply from the controller; reconnecting"); client.close() }
         return ok
     }
@@ -798,12 +832,13 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         while (true) {
             val client = awaitClient() ?: throw NotSentException("Not connected to the controller")
             appendLog("> $line")
+            val sentAt = nowMs()
             try {
                 return client.send(line).also { appendLog(it) }
             } catch (e: NotSentException) {
                 if (++attempt > 2) throw e
             } catch (e: NoReplyException) {
-                val alive = linkAlive(client)
+                val alive = linkAlive(client, sentAt)
                 if (!idempotent || alive || ++attempt > 2) throw e
                 appendLog("Sending again after reconnecting: $line")
             } catch (e: VantageException) {

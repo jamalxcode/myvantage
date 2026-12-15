@@ -59,6 +59,8 @@ class CommandClientTest {
                 // Errors only after a delay, so the error arrives while the next command waits.
                 verb == "SLOWBAD" -> { Thread.sleep(400); c.send("R:ERROR:20 Object Offline\r\n") }
                 verb == "DROP" -> { c.socket.close(); break }
+                // A broken stream: two megabytes without a newline.
+                verb == "FLOOD" -> c.send("S:" + "x".repeat(2 shl 20))
                 else -> c.send("R:$verb\r\n")
             }
         }
@@ -244,6 +246,37 @@ class CommandClientTest {
             // other poller's read, already queued, would go first too.
             assertTrue("user command waited too long: $order", order.indexOf("user") <= 1)
             assertEquals(7, order.size)
+            c.close()
+        }
+    }
+
+    @Test fun endlessLineEndsTheConnectionInsteadOfFillingMemory() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope, replyTimeoutMs = 5_000); c.connect()
+            runCatching { c.send("FLOOD") }
+            val cause = withTimeout(5_000) { c.disconnected.await() }
+            assertTrue("${cause.message}", cause.message!!.contains("too large"))
+        }
+    }
+
+    @Test fun lateRepliesStillCountAsSignsOfLife() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope); c.connect()
+            val before = nowMs()
+            // Times out on our side, but the late reply (400 ms) shows the link is alive.
+            try { c.send("INVOKE 1 Thermostat.GetHeatSetPoint", timeoutMs = 100); fail() } catch (e: NoReplyException) {}
+            delay(700)
+            assertTrue(c.lastReceivedMs >= before)
+            c.close()
+        }
+    }
+
+    @Test fun controllerHangingUpAtOnceIsExplained() = runBlocking {
+        // Like a controller that has no free connection slots: accepts, then closes straight away.
+        FakeController { c -> c.socket.close() }.use { fake ->
+            val c = CommandClient(settings(fake.port), scope)
+            val e = runCatching { c.connect() }.exceptionOrNull()
+            assertTrue("$e", e is VantageException && e !is LoginException && e.message!!.contains("hung up"))
             c.close()
         }
     }

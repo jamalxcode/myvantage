@@ -78,6 +78,9 @@
 44. **Retry by what the command does, not by the error.** Resending a level is harmless; resending "start scene" may run it twice. Knowing whether a command was *sent* (NotSent vs NoReply) is what makes a safe retry possible.
 45. **A fair lock isn't a priority queue.** Polls already waiting on the lock still go before a later tap. Background work has to stay out of the queue, not just yield at the door; the test proved the first version didn't help.
 46. **The system DNS lookup has no timeout.** Anything that resolves a name in the connect path needs its own limit.
+47. **"No reply in time" isn't "dead".** On a slow link replies queue behind each other; judging liveness by one reply killed a healthy connection. Any byte received is proof of life.
+48. **Every connection a phone abandons is still open on the server.** A flapping network strands one per blip; with a connection limit that locks the app out. Debounce reconnects, and explain the lockout rather than show "Socket closed".
+49. **A fault-injecting simulator finds what reading code doesn't.** The 8 s-latency and network-flapping bugs only showed up under injected faults.
 
 ## Next time / ideas
 

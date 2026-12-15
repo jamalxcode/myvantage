@@ -11,6 +11,14 @@ Usage:  python3 tools/fake_vantage.py [logfile] [--tls] [--no-echo]
   --no-echo  don't answer ECHO, like firmware that lacks it (tests the VERSION keepalive)
   --silent=2010,2001  these ports accept connections but never answer, like a router that
              silently drops them (the app sees a timeout, not "connection refused")
+  --drop-after=S  close every host-command connection S seconds after login (a flapping link)
+  --latency=MS    delay every host-command reply by MS milliseconds (a slow mobile link)
+  --junk          mix odd lines into the host-command stream: blank lines, unknown status
+                  messages, stray replies, garbage bytes (tests that nothing crashes)
+  --max-conns=N   accept at most N host-command connections at once; more are closed at
+                  once, like a controller's session limit (also shows leaked connections)
+  --idle-timeout=S  close a host-command connection that sent nothing for S seconds, the way a
+                  controller eventually frees a connection whose phone vanished
 From the Android emulator the host machine is 10.0.2.2."""
 import re, socketserver, threading, time, sys
 
@@ -79,17 +87,49 @@ def broadcast(msg):
             try: c.write(msg.encode())
             except Exception: pass
 
+def opt(name, default=None):
+    return next((a.split("=", 1)[1] for a in sys.argv if a.startswith(f"--{name}=")), default)
+DROP_AFTER = float(opt("drop-after", 0)); LATENCY = float(opt("latency", 0)) / 1000
+MAX_CONNS = int(opt("max-conns", 0)); JUNK = "--junk" in sys.argv
+IDLE = float(opt("idle-timeout", 0))
+JUNK_LINES = ["", "   ", "S:WHATEVER 1 2 3", "R:NOTHING_ASKED", "S:LOAD", "S:LOAD abc", "S:TEMP 51 hot",
+              "S:THERMOP 50", "EL: 1 2 3", "\x00\x01garbage\xff", "S:BLIND 30"]
+
 class Host(socketserver.StreamRequestHandler):
     def handle(self):
         authed, status = False, set()
-        with lock: clients.append(self.wfile)
+        with lock:
+            if MAX_CONNS and len(clients) >= MAX_CONNS:
+                log.write(f"REFUSED: {len(clients)} connections open\n"); return
+            clients.append(self.wfile)
+            log.write(f"CONN open ({len(clients)} now)\n")
+        if DROP_AFTER:
+            sock = self.request
+            threading.Timer(DROP_AFTER, lambda: (log.write("DROP connection\n"), sock.shutdown(2))).start()
+        import random
+        last = [time.time()]
+        if IDLE:
+            def reap(sock=self.request):
+                while True:
+                    time.sleep(1)
+                    if time.time() - last[0] > IDLE:
+                        log.write("IDLE connection closed\n")
+                        try: sock.shutdown(2)
+                        except OSError: pass
+                        return
+            threading.Thread(target=reap, daemon=True).start()
         try:
             for raw in self.rfile:
-                s = raw.decode().strip()
+                last[0] = time.time()
+                s = raw.decode(errors="replace").strip()
                 log.write(f"CMD < {s}\n")
                 t = s.split(" ")
                 v = t[0].upper()
-                def r(x): self.wfile.write((x + "\r\n").encode())
+                def r(x):
+                    if LATENCY: time.sleep(LATENCY)
+                    if JUNK and random.random() < 0.3:
+                        self.wfile.write((random.choice(JUNK_LINES) + "\r\n").encode("latin-1", "replace"))
+                    self.wfile.write((x + "\r\n").encode())
                 if v == "LOGIN":
                     ok = len(t) >= 3 and t[1].strip('"') == USER and t[2].strip('"') == PASS
                     authed = ok
@@ -161,8 +201,12 @@ class Host(socketserver.StreamRequestHandler):
                         broadcast(f"S:THERMFAN 50 {t[2]}\r\n")
                 elif v == "VERSION": r("R:VERSION 3.6.0.7")
                 else: r(f"R:ERROR:6 Syntax Error")
+        except OSError:
+            pass
         finally:
-            with lock: clients.remove(self.wfile)
+            with lock:
+                clients.remove(self.wfile)
+                log.write(f"CONN closed ({len(clients)} now)\n")
 
 class TS(socketserver.ThreadingTCPServer):
     allow_reuse_address = True; daemon_threads = True
