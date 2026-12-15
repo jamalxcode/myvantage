@@ -164,7 +164,7 @@ The owner asked for a second app, **remotevantage.apk**, to control the house fr
 
 A check of the address from the internet showed the router didn't yet forward the ports the app needs for control. Port details are not recorded here because this repo is public.
 
-**What the owner chose:** a separate app, a remembered controller certificate, encrypted connections with an unencrypted fallback ("check if it works, otherwise use unencrypted"), the remote address preset, automatic home/away switching, tuning for mobile data, and automatic publishing.
+**What the owner chose:** a separate app, a remembered controller certificate, encrypted connections with an unencrypted fallback ("check if it works, otherwise use unencrypted"), the remote address preset (later removed, see below), automatic home/away switching, tuning for mobile data, and automatic publishing.
 
 **What was built:**
 - **Two apps from one code base** (product flavors). MyVantage keeps its app id, so it updates as before. RemoteVantage installs alongside, with a green icon.
@@ -176,3 +176,5 @@ A check of the address from the internet showed the router didn't yet forward th
 **Testing.** 41 unit tests, including 4 new ones for the certificate check. On the emulator, against the simulated controller: remote on mobile data, at home on Wi-Fi, fallback when the home address doesn't answer, a changed certificate refused, Forget certificates, the unencrypted fallback, and MyVantage unchanged. The simulator was also fixed to answer `GetSysInfo`; without that, every first connection waited 30 s.
 
 **Still needed for real remote use:** the router must forward 2010 and 3010 (or 2001 and 3001 for unencrypted) to the controller.
+
+**Follow-up: the address was taken out of the build.** Because this repo and its releases are public, a preset address would publish the home's internet address to anyone. It is now typed in once in RemoteVantage's Settings and stored encrypted on the phone, like the password.

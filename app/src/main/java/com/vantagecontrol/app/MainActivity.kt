@@ -361,7 +361,7 @@ private fun SettingsScreen(
     onSave: (SavedSettings) -> Unit,
 ) {
     var host by rememberSaveable { mutableStateOf(current?.host ?: "") }
-    var remoteHost by rememberSaveable { mutableStateOf(current?.remoteHost ?: BuildConfig.DEFAULT_REMOTE_HOST) }
+    var remoteHost by rememberSaveable { mutableStateOf(current?.remoteHost ?: "") }
     var user by rememberSaveable { mutableStateOf(current?.username ?: "") }
     var pass by remember { mutableStateOf(current?.password ?: "") } // not saveable: Bundles aren't encrypted
     var tls by rememberSaveable { mutableStateOf(current?.tlsMode ?: TlsMode.AUTO) }
@@ -423,6 +423,7 @@ private fun SettingsScreen(
             if (BuildConfig.REMOTE) {
                 OutlinedTextField(remoteHost, { remoteHost = it }, Modifier.fillMaxWidth(),
                     label = { Text("Remote address (public IP or name)") },
+                    supportingText = { Text("Your home's internet address. Entered once and stored encrypted on this phone.") },
                     singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next))
             }
             OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Username (if required)") },

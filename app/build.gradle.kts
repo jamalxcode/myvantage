@@ -19,22 +19,21 @@ android {
         versionName = "1.0.$build"
     }
     // Two apps from the same code. "home" is MyVantage (same app id as before, so it keeps updating).
-    // "remote" is RemoteVantage: its own app id, so it installs alongside, with a preset remote address
-    // and home/away switching.
+    // "remote" is RemoteVantage: its own app id, so it installs alongside, with a remote address and
+    // home/away switching. The address is typed in once in Settings (stored encrypted), never built in,
+    // so it isn't published in this public repo or the APK.
     flavorDimensions += "edition"
     productFlavors {
         create("home") {
             dimension = "edition"
             resValue("string", "app_name", "MyVantage")
             buildConfigField("boolean", "REMOTE", "false")
-            buildConfigField("String", "DEFAULT_REMOTE_HOST", "\"\"")
         }
         create("remote") {
             dimension = "edition"
             applicationId = "com.vantagecontrol.remote"
             resValue("string", "app_name", "RemoteVantage")
             buildConfigField("boolean", "REMOTE", "true")
-            buildConfigField("String", "DEFAULT_REMOTE_HOST", "\"\"")
         }
     }
     signingConfigs {

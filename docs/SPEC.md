@@ -262,7 +262,7 @@ App hidden ──► session cancelled, sockets closed, state Idle
 - **Cancelling a session** closes its sockets, which unblocks any blocking read.
 
 ### 3.1a Home or away (RemoteVantage)
-Settings has a **home address** (optional) and a **remote address** (preset at build time; editable). Each session picks a route:
+Settings has a **home address** (optional) and a **remote address**, typed in once and stored encrypted with the other settings. No address is built into the app. Each session picks a route:
 1. If a home address is set and the phone is on **Wi-Fi or Ethernet**, the home address is tried with a 3 s timeout (in Auto mode, TLS on 3010 then plain on 3001).
 2. If that fails for any reason, including someone else's Wi-Fi or a different certificate on that network, the remote address is used.
 3. On mobile data the remote address is used directly.

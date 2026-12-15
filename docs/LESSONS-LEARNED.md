@@ -65,6 +65,7 @@
 31. **Build a variant as a product flavor, not a copy.** RemoteVantage is the same code with a flag, so every fix lands in both apps. MyVantage keeps its original app id, so it still updates in place.
 32. **Trust on first use needs an escape hatch.** Remembering the controller's certificate stops impersonation, but a replaced controller would lock the app out forever without a "Forget certificates" button.
 33. **Remote access is a router problem first.** Forwarding only some ports gives an app that can list devices but not control them, while still exposing the system. Forward the encrypted pair (2010 and 3010) or use a VPN.
+34. **Nothing personal in a public build.** A preset home address ends up in the public repo and in every downloadable APK. Settings that identify a home (addresses, names, credentials) belong in the app's encrypted settings, entered once.
 
 ## Next time / ideas
 

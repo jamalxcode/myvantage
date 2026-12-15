@@ -54,7 +54,7 @@ Needs Android 8.0 (API 26) or newer.
 - **Home or away, automatically.** On Wi-Fi it tries the controller's home address first; if that doesn't answer (or you're on someone else's Wi-Fi) it uses the remote address. On mobile data it goes straight to the remote address. The top bar says *Connected at home* or *Connected remotely*.
 - **Encrypted when possible.** Auto tries the encrypted ports first and falls back to unencrypted only if they don't answer; the top bar then says *unencrypted*.
 - **Tuned for mobile data:** longer timeouts, and keepalives every 30 s so the carrier doesn't drop the connection.
-- The remote address is preset and can be changed in Settings.
+- You type the remote address in Settings once; it is stored encrypted on the phone and is not built into the app or kept in this repo.
 
 ## Setup
 
