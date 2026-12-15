@@ -124,6 +124,19 @@ fun normalizeHost(input: String): String {
     return h.removePrefix("[").removeSuffix("]")
 }
 
+/** Undoes [after]'s changes to [cur] field by field, where [cur] still shows the value from [after]. */
+internal fun revertChange(cur: Climate, before: Climate, after: Climate): Climate {
+    fun <T> pick(c: T, b: T, a: T) = if (a != b && c == a) b else c
+    return cur.copy(
+        indoor = pick(cur.indoor, before.indoor, after.indoor),
+        heat = pick(cur.heat, before.heat, after.heat),
+        cool = pick(cur.cool, before.cool, after.cool),
+        mode = pick(cur.mode, before.mode, after.mode),
+        fan = pick(cur.fan, before.fan, after.fan),
+        status = pick(cur.status, before.status, after.status),
+    )
+}
+
 /** Where the current session is connected: [away] means over the internet (the remote address). */
 data class Route(val host: String, val tls: Boolean, val away: Boolean)
 
@@ -156,6 +169,9 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var slowLink = false
     private val readTimeoutMs: Long get() = if (slowLink) 6_000 else 3_000
 
+    /** Password typed in Settings but not saved yet. Kept here, not in a Bundle, so it survives rotation without being written anywhere. */
+    var draftPassword: String? = null
+
     private val _log = MutableStateFlow<List<String>>(emptyList())
     val log: StateFlow<List<String>> = _log
 
@@ -174,6 +190,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     /** Bumped on each local thermostat change, so a read that started before it doesn't overwrite it. */
     private val climateEpoch = java.util.concurrent.ConcurrentHashMap<Int, Int>()
     private var session: Job? = null
+    /** Set by a login or certificate error; only the user (Retry, Save, Forget) clears it. */
+    @Volatile private var blocked = false
     private var inForeground = false
     /** Wakes the reconnect backoff early (network came back, user tapped retry). */
     private val kick = Channel<Unit>(Channel.CONFLATED)
@@ -188,18 +206,27 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var network: Network? = null
     /** Bumped on every default-network change, so a session that was still choosing its route notices. */
     @Volatile private var networkGen = 0
+    /** True once the network has been lost, so the next onAvailable counts as a change. */
+    @Volatile private var lostNetwork = false
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(n: Network) {
             val previous = network
             network = n
             // The default network changed (e.g. Wi-Fi to mobile data, often without an onLost first):
             // the socket is on the old network, so reconnect now rather than at the read timeout.
-            if (previous != null && previous != n) { networkGen++; cmd?.close() }
+            if (previous != n && (previous != null || lostNetwork)) {
+                lostNetwork = false
+                networkGen++
+                cmd?.close()
+                // Start over at once on the new network: the session may be mid-login or reading the
+                // configuration on the old one, and a fresh session also resets the backoff.
+                viewModelScope.launch(Dispatchers.Main) { if (session?.isActive == true) connect(force = true, user = false) }
+            }
             kick.trySend(Unit)
         }
         override fun onLost(n: Network) {
             // Only the network we're on matters; drop the socket now instead of waiting for the read timeout.
-            if (n == network) { network = null; networkGen++; cmd?.close() }
+            if (n == network) { network = null; lostNetwork = true; networkGen++; cmd?.close() }
         }
     }
 
@@ -216,6 +243,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             _devices.value = cached
             _ready.value = true
             if (!st.persistent) notify("Secure storage unavailable: settings won't be kept after the app closes")
+            else if (st.wasReset) notify("Saved settings couldn't be read and were reset; please enter them again")
             connect()
         }
         // Sessions run only while the app is visible: no battery drain or stale sockets in the background.
@@ -234,6 +262,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         if (clean.host.isEmpty() && clean.remoteHost.isEmpty()) { notify("Enter the controller's IP address"); return }
         if (BuildConfig.REMOTE && clean.remoteHost.isEmpty()) { notify("Enter the remote address"); return }
         val old = _settings.value
+        // A different controller has a different certificate: start trust on first use again.
+        if (old != null && clean.cacheKey != old.cacheKey) { store.forgetCertificates(); _hasPins.value = false }
         store.save(clean)
         _settings.value = clean
         if (clean.cacheKey != old?.cacheKey) _devices.value = store.loadDevices(clean.cacheKey)
@@ -266,7 +296,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 // TLS worked before: a failure now is an outage, not a reason to send the password in the clear.
                 // Also when any certificate is remembered: the controller speaks TLS, so a plain answer at this
                 // address (someone else's Wi-Fi, or a blocked TLS port on the way) must not get the password.
-                TlsMode.AUTO -> if (store.tlsConfirmed(host) || store.pins.get("3010") != null) {
+                TlsMode.AUTO -> if (store.tlsConfirmed(host) || store.hasPins()) {
                     if (probe) openSocket(host, 3010, true, timeoutMs, pins).close()
                     true
                 } else {
@@ -298,7 +328,9 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Starts a session if none is running. [force] restarts it (e.g. the user tapped retry). */
-    fun connect(force: Boolean = false) {
+    /** [user]: the user asked (Retry, Save, Forget), which also lifts a login or certificate block. */
+    fun connect(force: Boolean = false, user: Boolean = force) {
+        if (user) blocked = false else if (blocked) return
         val s = _settings.value ?: return
         if (!inForeground || storeOrNull == null) return
         if (!force && session?.isActive == true) { kick.trySend(Unit); return }
@@ -311,7 +343,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         session?.cancel()
         session = null
         cmd?.close()
-        _state.value = ConnState.Idle
+        // Keep a login or certificate error on screen: nothing retries it, so the user needs its Retry button.
+        if (!blocked) _state.value = ConnState.Idle
     }
 
     private suspend fun sessionLoop(s: SavedSettings) {
@@ -324,10 +357,12 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: CertificateChangedException) {
                 _hasPins.value = true
+                blocked = true
                 _state.value = ConnState.Error(e.message ?: "Certificate changed", retrying = false)
                 appendLog("! ${e.message}")
                 return
             } catch (e: LoginException) {
+                blocked = true
                 _state.value = ConnState.Error(e.message ?: "Login failed", retrying = false)
                 appendLog("! ${e.message}")
                 return
@@ -629,6 +664,11 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         if (line.startsWith("R:ECHO")) return // keepalive noise
         appendLog(line)
         val t = line.split(' ')
+        // A thermostat event is newer than any poll in progress: make that poll discard its results.
+        when (t.getOrNull(0)) {
+            "S:THERMOP", "S:THERMFAN" -> t.getOrNull(1)?.toIntOrNull()?.let { climateEpoch.merge(it, 1, Int::plus) }
+            "S:TEMP" -> t.getOrNull(1)?.toIntOrNull()?.let { tempChildren[it] }?.let { climateEpoch.merge(it.first, 1, Int::plus) }
+        }
         when (t.getOrNull(0)) {
             "S:LOAD", "S:BLIND" -> setLevel(t.getOrNull(1)?.toIntOrNull(), t.getOrNull(2)?.toFloatOrNull())
             // S:THERMOP <vid> OFF|COOL|HEAT|AUTO
@@ -731,7 +771,9 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         val client = liveClient() ?: return
         climateEpoch.merge(vid, 1, Int::plus)
         updateClimate(vid) { change(it) }
-        val undo = { updateClimate(vid) { if (it == after) before else it } }
+        // Put back only the field this command changed, and only if it still shows the optimistic value:
+        // other fields (e.g. the room temperature) may have been updated meanwhile.
+        val undo = { updateClimate(vid) { revertChange(it, before, after) } }
         viewModelScope.launch {
             suspend fun send(line: String): String {
                 appendLog("> $line")

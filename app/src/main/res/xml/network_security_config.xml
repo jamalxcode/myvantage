@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Raw TCP sockets are not governed by this, but allow cleartext for local-network use. -->
+<!-- The app talks to the controller over raw TCP sockets, which this doesn't govern. It makes no
+     HTTP requests, so cleartext HTTP is not needed. -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="true" />
+    <base-config cleartextTrafficPermitted="false" />
 </network-security-config>

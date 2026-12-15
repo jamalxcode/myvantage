@@ -24,12 +24,13 @@ class CommandClientTest {
         ConnectionSettings("127.0.0.1", user, pass, useTls = false, configPort = port, commandPort = port)
 
     /** A host-command service that understands a few commands and pushes a status line. */
-    private fun controller(requireLogin: Boolean = true, loginOk: Boolean = true) = FakeController { c ->
+    private fun controller(requireLogin: Boolean = true, loginOk: Boolean = true, loginReply: String? = null) = FakeController { c ->
         var authed = !requireLogin
         while (true) {
             val line = c.readLine() ?: break
             val verb = line.substringBefore(' ')
             when {
+                verb == "LOGIN" && loginReply != null -> c.send("$loginReply\r\n")
                 verb == "LOGIN" -> if (loginOk) { authed = true; c.send("R:LOGIN SUCCESSFUL\r\n") } else c.send("R:ERROR:23 Login Failed\r\n")
                 !authed -> c.send("R:ERROR:21 Login Required\r\n")
                 verb == "VERSION" -> c.send("R:VERSION 3.6.0.7\r\n")
@@ -79,6 +80,19 @@ class CommandClientTest {
     @Test fun wrongPasswordIsLoginException() = runBlocking {
         controller(loginOk = false).use { fake ->
             try { CommandClient(settings(fake.port), scope).connect(); fail() } catch (e: LoginException) { }
+        }
+    }
+
+    @Test fun loginErrorOtherThanCredentialsIsRetryable() = runBlocking {
+        // e.g. a controller still starting up after a power cut: not a wrong password, so not a LoginException.
+        controller(loginReply = "R:ERROR:16 Not Initialized").use { fake ->
+            try {
+                CommandClient(settings(fake.port), scope).connect(); fail()
+            } catch (e: LoginException) {
+                fail("must be retryable, got LoginException")
+            } catch (e: VantageException) {
+                assertTrue(e.message!!, e.message!!.contains("not initialized"))
+            }
         }
     }
 

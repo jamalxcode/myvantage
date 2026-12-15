@@ -201,6 +201,55 @@ class ConfigClientTest {
         assertEquals(emptyList<Int>(), ConfigClient.parsePeers("<SysInfo><MasterNumber>1</MasterNumber></SysInfo>"))
     }
 
+    @Test fun pageOfOnlyMalformedObjectsDoesNotEndTheListing() = runBlocking {
+        var pages = 0
+        FakeController { c ->
+            while (true) {
+                val line = c.readLine() ?: break
+                when {
+                    line.startsWith("<ILogin>") -> c.send("<ILogin><Login><return>true</return></Login></ILogin>\n")
+                    line.contains("<GetSysInfo>") -> c.send(sysInfo(""))
+                    line.contains("<OpenFilter>") -> c.send("<IConfiguration><OpenFilter><return>7</return></OpenFilter></IConfiguration>\n")
+                    line.contains("<GetFilterResults>") -> c.send(when (pages++) {
+                        0 -> "<IConfiguration><GetFilterResults><return><Object VID=\"12\"><Load VID=\"12\"><Name>Broken <b></Name></Load></Object></return></GetFilterResults></IConfiguration>\n"
+                        1 -> "<IConfiguration><GetFilterResults><return><Object VID=\"13\"><Load VID=\"13\"><Name>Good</Name></Load></Object></return></GetFilterResults></IConfiguration>\n"
+                        else -> "<IConfiguration><GetFilterResults><return></return></GetFilterResults></IConfiguration>\n"
+                    })
+                    line.contains("<CloseFilter>") -> c.send("<IConfiguration><CloseFilter><return>true</return></CloseFilter></IConfiguration>\n")
+                }
+            }
+        }.use { fake ->
+            ConfigClient(settings(fake.port)).use { cfg ->
+                assertEquals(listOf(13), cfg.fetchObjects(listOf("Load")).map { it.vid })
+            }
+        }
+    }
+
+    @Test fun failingPeerControllerKeepsTheOthersObjects() = runBlocking {
+        FakeController { c ->
+            while (true) {
+                val line = c.readLine() ?: break
+                val peer = line.startsWith("<?Master 2?>")
+                var page = 0
+                when {
+                    line.startsWith("<ILogin>") -> c.send("<ILogin><Login><return>true</return></Login></ILogin>\n")
+                    line.contains("<GetSysInfo>") -> c.send(sysInfo("<App>2</App>"))
+                    // Controller 2 misbehaves: no filter handle.
+                    line.contains("<OpenFilter>") -> c.send(if (peer) "<IConfiguration><OpenFilter><return></return></OpenFilter></IConfiguration>\n"
+                        else "<IConfiguration><OpenFilter><return>7</return></OpenFilter></IConfiguration>\n")
+                    line.contains("<GetFilterResults>") -> c.send(if (getFilterLines.size == 0)
+                        "<IConfiguration><GetFilterResults><return><Object VID=\"10\"><Load VID=\"10\"><Name>L10</Name></Load></Object></return></GetFilterResults></IConfiguration>\n"
+                        else "<IConfiguration><GetFilterResults><return></return></GetFilterResults></IConfiguration>\n").also { getFilterLines += line; page++ }
+                    line.contains("<CloseFilter>") -> c.send("<IConfiguration><CloseFilter><return>true</return></CloseFilter></IConfiguration>\n")
+                }
+            }
+        }.use { fake ->
+            ConfigClient(settings(fake.port)).use { cfg ->
+                assertEquals(listOf(10), cfg.fetchObjects(listOf("Load")).map { it.vid })
+            }
+        }
+    }
+
     @Test fun objectsAreFetchedFromEveryControllerWithoutDuplicates() = runBlocking {
         val sent = java.util.Collections.synchronizedList(mutableListOf<String>())
         FakeController { c ->

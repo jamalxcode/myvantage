@@ -24,6 +24,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.material3.AlertDialog
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -77,9 +81,10 @@ fun App(vm: VantageViewModel = viewModel()) {
         if (settings != null) BackHandler { showSettings = false }
         SettingsScreen(
             settings, snackbar, hasPins, onForget = { vm.forgetCertificates() },
-            onCancel = if (settings != null) ({ showSettings = false }) else null,
+            draftPassword = vm.draftPassword, onDraftPassword = { vm.draftPassword = it },
+            onCancel = if (settings != null) ({ vm.draftPassword = null; showSettings = false }) else null,
         ) {
-            vm.save(it); showSettings = false
+            vm.draftPassword = null; vm.save(it); showSettings = false
         }
         return
     }
@@ -137,7 +142,7 @@ fun App(vm: VantageViewModel = viewModel()) {
             }
         },
     ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize()) {
+        Column(Modifier.padding(pad).consumeWindowInsets(pad).fillMaxSize()) {
             if (state is ConnState.Connecting) LinearProgressIndicator(Modifier.fillMaxWidth())
             (state as? ConnState.Error)?.let { ErrorBanner(it, onRetry = { vm.connect(force = true) }, onSettings = { showSettings = true }) }
             if (tab == Tab.Console) {
@@ -163,6 +168,7 @@ fun App(vm: VantageViewModel = viewModel()) {
                             when {
                                 query.isNotBlank() -> "No matches"
                                 state is ConnState.Connecting -> "Loading…"
+                                state !is ConnState.Connected -> "Not connected"
                                 kind == Kind.CLIMATE -> "No thermostats in the controller's configuration"
                                 else -> "Nothing here"
                             },
@@ -210,6 +216,7 @@ private fun ErrorBanner(e: ConnState.Error, onRetry: () -> Unit, onSettings: () 
 private fun LightCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
     val level = d.level ?: 0f
     var dragging by remember(d.vid) { mutableStateOf<Float?>(null) }
+    LaunchedEffect(enabled) { if (!enabled) dragging = null } // a drag cut off by a disconnect
     val isLoad = d.type == "Load"
     ElevatedCard(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Column(Modifier.padding(12.dp)) {
@@ -227,15 +234,19 @@ private fun LightCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
                 }
                 if (isLoad) {
                     Switch(checked = level > 0f, enabled = enabled,
+                        modifier = Modifier.semantics { contentDescription = d.name },
                         onCheckedChange = { vm.setLoad(d.vid, if (it) 100f else 0f) })
                 } else {
-                    TextButton(enabled = enabled, onClick = { vm.setLoad(d.vid, 0f) }) { Text("Off") }
-                    FilledTonalButton(enabled = enabled, onClick = { vm.setLoad(d.vid, 100f) }) { Text("On") }
+                    TextButton(enabled = enabled, onClick = { vm.setLoad(d.vid, 0f) },
+                        modifier = Modifier.semantics { contentDescription = "${d.name} off" }) { Text("Off") }
+                    FilledTonalButton(enabled = enabled, onClick = { vm.setLoad(d.vid, 100f) },
+                        modifier = Modifier.semantics { contentDescription = "${d.name} on" }) { Text("On") }
                 }
             }
             if (!d.isRelay && isLoad) {
                 Slider(
                     value = dragging ?: level, valueRange = 0f..100f, enabled = enabled,
+                    modifier = Modifier.semantics { contentDescription = "${d.name} brightness" },
                     onValueChange = { dragging = it },
                     onValueChangeFinished = { dragging?.let { vm.setLoad(d.vid, it) }; dragging = null },
                 )
@@ -252,9 +263,9 @@ private fun BlindCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
                 Text(d.name, style = MaterialTheme.typography.bodyLarge)
                 Text(d.level?.let { "${it.toInt()}% open" } ?: d.type, style = MaterialTheme.typography.labelSmall)
             }
-            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Open") }) { Icon(Icons.Default.KeyboardArrowUp, "Open") }
-            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Stop") }) { Icon(Icons.Default.Stop, "Stop") }
-            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Close") }) { Icon(Icons.Default.KeyboardArrowDown, "Close") }
+            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Open") }) { Icon(Icons.Default.KeyboardArrowUp, "Open ${d.name}") }
+            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Stop") }) { Icon(Icons.Default.Stop, "Stop ${d.name}") }
+            IconButton(enabled = enabled, onClick = { vm.blind(d.vid, "Close") }) { Icon(Icons.Default.KeyboardArrowDown, "Close ${d.name}") }
         }
     }
 }
@@ -325,7 +336,8 @@ private fun SceneCard(d: Device, enabled: Boolean, vm: VantageViewModel) {
     ElevatedCard(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(d.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-            FilledTonalButton(enabled = enabled && !cooling, onClick = { cooling = true; vm.runScene(d.vid) }) { Text("Run") }
+            FilledTonalButton(enabled = enabled && !cooling, onClick = { cooling = true; vm.runScene(d.vid) },
+                modifier = Modifier.semantics { contentDescription = "Run ${d.name}" }) { Text("Run") }
         }
     }
 }
@@ -335,8 +347,13 @@ private fun ConsoleScreen(vm: VantageViewModel, enabled: Boolean) {
     val log by vm.log.collectAsStateWithLifecycle()
     var line by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
-    LaunchedEffect(log) { if (log.isNotEmpty()) listState.scrollToItem(log.size - 1) }
-    val submit = { if (line.isNotBlank()) { vm.raw(line); line = "" } }
+    // Follow new lines only when already at the bottom, so reading older lines isn't interrupted.
+    var follow by remember { mutableStateOf(true) }
+    LaunchedEffect(listState.canScrollForward, listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) follow = !listState.canScrollForward
+    }
+    LaunchedEffect(log) { if (log.isNotEmpty() && follow) listState.scrollToItem(log.size - 1) }
+    val submit = { if (enabled && line.isNotBlank()) { vm.raw(line); line = "" } }
     Column(Modifier.fillMaxSize().imePadding().padding(12.dp)) {
         LazyColumn(Modifier.weight(1f), state = listState) {
             items(log) { Text(it, fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
@@ -357,13 +374,16 @@ private fun SettingsScreen(
     snackbar: SnackbarHostState,
     hasPins: Boolean,
     onForget: () -> Unit,
+    draftPassword: String?,
+    onDraftPassword: (String) -> Unit,
     onCancel: (() -> Unit)?,
     onSave: (SavedSettings) -> Unit,
 ) {
     var host by rememberSaveable { mutableStateOf(current?.host ?: "") }
     var remoteHost by rememberSaveable { mutableStateOf(current?.remoteHost ?: "") }
     var user by rememberSaveable { mutableStateOf(current?.username ?: "") }
-    var pass by remember { mutableStateOf(current?.password ?: "") } // not saveable: Bundles aren't encrypted
+    // Not rememberSaveable (Bundles aren't encrypted): the draft lives in the ViewModel, so a rotation keeps it.
+    var pass by remember { mutableStateOf(draftPassword ?: current?.password ?: "") }
     var tls by rememberSaveable { mutableStateOf(current?.tlsMode ?: TlsMode.AUTO) }
     var showPass by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
@@ -376,7 +396,11 @@ private fun SettingsScreen(
         found.clear()
         scope.launch {
             kotlinx.coroutines.withTimeoutOrNull(10_000) {
-                discoverControllers(ctx).collect { f -> if (found.none { it.host == f.host }) found += f }
+                discoverControllers(ctx.applicationContext).collect { f ->
+                    val i = found.indexOfFirst { it.host == f.host }
+                    // A controller advertising both services is a TLS controller.
+                    if (i < 0) found += f else if (f.tls && !found[i].tls) found[i] = f
+                }
             }
             scanning = false
             if (found.isEmpty()) snackbar.showSnackbar("No controllers found. Enter the IP address instead.")
@@ -385,7 +409,7 @@ private fun SettingsScreen(
 
     Scaffold(snackbarHost = { SnackbarHost(snackbar) }) { pad ->
         Column(
-            Modifier.padding(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
+            Modifier.padding(pad).consumeWindowInsets(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("Controller", style = MaterialTheme.typography.headlineSmall)
@@ -428,12 +452,12 @@ private fun SettingsScreen(
             }
             OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Username (if required)") },
                 singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next))
-            OutlinedTextField(pass, { pass = it }, Modifier.fillMaxWidth(), label = { Text("Password") }, singleLine = true,
+            OutlinedTextField(pass, { pass = it; onDraftPassword(it) }, Modifier.fillMaxWidth(), label = { Text("Password") }, singleLine = true,
                 visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 trailingIcon = {
                     IconButton(onClick = { showPass = !showPass }) {
-                        Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility, "Show password")
+                        Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (showPass) "Hide password" else "Show password")
                     }
                 })
             Text("A non-admin user needs Read State, Write State and Read Config permissions in Design Center.",
@@ -460,7 +484,16 @@ private fun SettingsScreen(
                 Text("Security certificate", style = MaterialTheme.typography.titleSmall)
                 Text("The controller's certificate is remembered, and a different one is refused. " +
                     "Forget it only if the controller was replaced or reset.", style = MaterialTheme.typography.labelSmall)
-                OutlinedButton(onClick = onForget) { Text("Forget certificates") }
+                var confirm by remember { mutableStateOf(false) }
+                OutlinedButton(onClick = { confirm = true }) { Text("Forget certificates") }
+                if (confirm) AlertDialog(
+                    onDismissRequest = { confirm = false },
+                    title = { Text("Forget certificates?") },
+                    text = { Text("The next certificate the app sees will be trusted. Do this only if the controller was " +
+                        "replaced or reset, and preferably while on your home Wi-Fi.") },
+                    confirmButton = { TextButton(onClick = { confirm = false; onForget() }) { Text("Forget") } },
+                    dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+                )
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -34,6 +34,10 @@ class SettingsStore(private val ctx: Context) {
     private val cache: SharedPreferences = ctx.getSharedPreferences("vantage_cache", Context.MODE_PRIVATE)
     private var memory: SavedSettings? = null
 
+    /** True when unreadable saved settings were wiped at startup, so the user can be told why they're gone. */
+    var wasReset = false
+        private set
+
     /** False when settings can't be saved across restarts. */
     val persistent: Boolean get() = secure != null
 
@@ -46,14 +50,27 @@ class SettingsStore(private val ctx: Context) {
         )
     }
 
+    private fun tryOpen(): SharedPreferences = create().also { it.all } // force a decrypt now, so corruption shows up here
+
     private fun openSecure(): SharedPreferences? = try {
-        create().also { it.all } // force a decrypt now, so corruption shows up here
+        tryOpen()
     } catch (e: Exception) {
-        Log.w(TAG, "Secure prefs unreadable, resetting", e)
-        runCatching { ctx.deleteSharedPreferences(FILE) }
-        try { create() } catch (e2: Exception) {
-            Log.e(TAG, "Secure prefs unavailable; settings kept in memory only", e2)
-            null
+        Log.w(TAG, "Secure prefs unreadable, retrying once", e)
+        try {
+            tryOpen() // the Keystore sometimes fails transiently right after boot
+        } catch (e1: Exception) {
+            Log.w(TAG, "Secure prefs still unreadable, resetting", e1)
+            wasReset = true
+            runCatching { ctx.deleteSharedPreferences(FILE) }
+            // The master key itself may be the broken part (e.g. after a restore); recreate it too.
+            runCatching {
+                java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                    .deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+            }
+            try { create() } catch (e2: Exception) {
+                Log.e(TAG, "Secure prefs unavailable; settings kept in memory only", e2)
+                null
+            }
         }
     }
 

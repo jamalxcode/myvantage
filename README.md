@@ -32,7 +32,7 @@ Needs Android 8.0 (API 26) or newer.
 | Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
 | Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage |
 | RemoteVantage needs | Router forwarding ports 2010 and 3010 to the controller (see [Setup](#setup)) |
-| Automated tests | 41, run by CI before every release |
+| Automated tests | 46, run by CI before every release |
 
 <img src="docs/climate-tab.png" alt="Climate tab" width="280" align="right">
 
@@ -59,7 +59,7 @@ Needs Android 8.0 (API 26) or newer.
 - **Encrypted when possible.** Auto tries the encrypted ports first and falls back to unencrypted only if they don't answer; the top bar then says *unencrypted*.
 - **Tuned for mobile data:** longer timeouts, and keepalives every 30 s so the carrier doesn't drop the connection.
 - You type the remote address in Settings once; it is stored encrypted on the phone and is not built into the app or kept in this repo.
-- No logout needed: leaving the app closes the connection, and the controller keeps no session. A screen lock protects the stored password; if the phone is lost, change the controller password.
+- No logout needed: leaving the app closes the connection, and the controller keeps no session. The stored password is encrypted with a key in the phone's Keystore; anyone who can use the unlocked phone can still open the app, so use a screen lock, and if the phone is lost, change the controller password.
 
 ## Setup
 
@@ -124,7 +124,7 @@ On the config port, the app checks whether a login is required the same way aiov
 
 ### TLS
 
-Controllers ship self-signed certificates, so the app connects with TLS but **doesn't verify the certificate**. It enables every TLS version the phone supports, including 1.0/1.1, because older controller firmware may not speak anything newer. This matches aiovantage's default. Traffic is encrypted, but someone already on your LAN could in theory intercept it.
+Controllers ship self-signed certificates, so no certificate authority can vouch for them. Instead the app **remembers the controller's certificate on first use** and refuses a different one afterwards (see [Features](#features)). It enables every TLS version the phone supports, including 1.0/1.1, because older controller firmware may not speak anything newer. The one exposure is the very first connection, so set the app up on your own network.
 
 ### App architecture
 
@@ -167,13 +167,16 @@ app/src/remote/res/      RemoteVantage's icon colour
 | RemoteVantage on someone else's Wi-Fi | The home address doesn't answer (or has the wrong certificate), so it uses the remote address. Once the controller's certificate is known, an unencrypted answer never gets the password. |
 | Encrypted port blocked on the way (remote) | Once TLS is known, the app keeps retrying TLS instead of dropping to unencrypted. |
 | Network changes while connecting | The session starts over, so home/away is chosen for the new network. |
+| Wrong password | Stops and shows the error, also after reopening the app; only Retry, Save or Forget tries again, so a bad password isn't sent over and over. |
+| Controller still starting up (login refused with another error) | Retried with backoff, not reported as a wrong password. |
+| One controller in a multi-controller system misbehaves | The others' devices still load. |
 | App goes to the background | Disconnects (no battery drain or stale sockets), and reconnects when you return. |
 | Encrypted storage can't be read (Keystore reset) | Resets it instead of crashing, so you re-enter the settings. |
-| A newline in a console command | Removed, so one typed command can't send several. |
+| A newline in a console command | Replaced with a space, so one typed command can't send several. |
 
 ### Tests
 
-`app/src/test` has 41 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
+`app/src/test` has 46 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
 - login success, failure and "required" (including a controller that hangs up)
 - paging through objects, malformed objects, and systems with several controllers
 - dropped connections, silent controllers and timeouts

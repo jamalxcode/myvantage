@@ -68,6 +68,9 @@
 34. **Nothing personal in a public build.** A preset home address ends up in the public repo and in every downloadable APK. Settings that identify a home (addresses, names, credentials) belong in the app's encrypted settings, entered once.
 35. **A "fall back to plain" rule needs to know what it already knows.** Remembering TLS per address let a new address (remote, or a stranger's Wi-Fi) fall back to plain text even though the controller's certificate proved it speaks TLS. Any remembered certificate now means TLS-only.
 36. **Network changes can happen mid-connect.** Closing the live socket isn't enough when there isn't one yet; a generation counter lets the session notice and start over.
+37. **Split a review by area and give each reviewer the whole picture.** Two parallel reviewers (connection logic; UI, storage, build and docs) found 20+ real issues the earlier, diff-only reviews missed: a password lost on rotation, a release tag that could point at the wrong commit, a login error code treated as a wrong password.
+38. **Prove a regression test catches its bug.** Temporarily undoing three fixes made exactly three new tests fail, which shows they test the right thing.
+39. **"Stop retrying" must survive the app lifecycle.** Going to the background reset the error to "Paused", hiding the Retry button, and reopening the app quietly retried a bad password. A blocked flag, cleared only by the user, fixes both.
 
 ## Next time / ideas
 

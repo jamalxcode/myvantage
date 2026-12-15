@@ -107,3 +107,19 @@ class CertPinTest {
         assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", fingerprint(ByteArray(0)))
     }
 }
+
+class RevertChangeTest {
+    @Test fun onlyTheChangedFieldIsRestored() {
+        val before = Climate(indoor = 22f, heat = 20f, mode = 1)
+        val after = before.copy(heat = 21f)
+        val now = after.copy(indoor = 22.5f) // the room temperature changed meanwhile
+        assertEquals(now.copy(heat = 20f), revertChange(now, before, after))
+    }
+
+    @Test fun aNewerValueIsKept() {
+        val before = Climate(mode = 1)
+        val after = before.copy(mode = 2)
+        val now = after.copy(mode = 3) // a status event set another mode since
+        assertEquals(now, revertChange(now, before, after))
+    }
+}

@@ -21,6 +21,9 @@ jobs:
       BUILD_NUMBER: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # gh uses GH_TOKEN; don't leave a write token in .git/config while Gradle runs third-party code.
+          persist-credentials: false
 
       - uses: actions/setup-java@v6
         with:
@@ -67,6 +70,7 @@ jobs:
           else
             gh release create "$TAG" VantageControl.apk remotevantage.apk \
               --title "MyVantage $TAG" \
+              --target "$GITHUB_SHA" \
               --notes "Built from ${GITHUB_SHA::7}: $(git log -1 --pretty=%s)" \
               --latest
           fi

@@ -229,3 +229,60 @@ The review found real issues, which were fixed:
 One limit remains, inherent to trust on first use: the very first connection is trusted. So set the app up at home.
 
 **"Is there such a thing as a logout?"** It isn't needed. The app closes its connection whenever it leaves the screen, and the controller keeps no session. The stored password is protected by the phone's screen lock. If the phone is lost, change the controller password.
+
+## 15. "Review it for bugs and issues" (v1.0.19)
+
+Two independent reviewers read the whole app in parallel, one per area:
+- connection, encryption and protocol;
+- screens, saved settings, build, release and the docs.
+
+Each finding was checked against the code before fixing. **Privacy check:** no personal data is left in the repo.
+
+**Connection and protocol fixes:**
+- **Network change mid-login or mid-configuration:** the whole session now restarts at once, with no 30 s backoff wait.
+- **Login errors:** only "login failed" or "login required" count as a wrong password. A controller still booting is retried.
+- **Thermostats:**
+  - a poll no longer overwrites a newer status from the wall unit;
+  - a refused change is rolled back field by field, so a room-temperature update in between no longer blocks the undo.
+- **Device list:**
+  - a page of only malformed objects no longer cuts the list short;
+  - one misbehaving controller no longer loses the others' devices.
+- **Certificates:**
+  - any remembered certificate (not only port 3010's) means encrypted-only;
+  - pointing the app at a different controller forgets the old certificates.
+- **TLS error message:** it no longer suggests turning encryption off.
+- **Late-reply timing** now uses a clock that can't jump when the phone's time changes.
+
+**Screens, storage, build and docs fixes:**
+- **Settings screen:**
+  - the password being typed is no longer lost when the phone rotates; it's kept in memory, never written to unencrypted storage;
+  - "Forget certificates" asks for confirmation.
+- **Login and errors:**
+  - a wrong password stops retrying for good, until Retry, Save or Forget. Reopening the app no longer retries it quietly, and the error and its Retry button stay on screen;
+  - unreadable saved settings are retried once, then reset together with their key, and the user is told.
+- **Controls and lists:**
+  - every switch, slider and button is named for screen readers;
+  - the console no longer jumps to the bottom while you read older lines, and its keyboard Send respects the offline state;
+  - the keyboard no longer leaves a gap;
+  - a slider can't get stuck after a disconnect mid-drag;
+  - discovery prefers the encrypted service;
+  - an empty list says "Not connected" instead of "Nothing here".
+- **Release workflow:**
+  - the release tag now points at the commit the APKs were built from;
+  - the write token is no longer left where build tools could read it.
+- **Network config:** cleartext HTTP is now forbidden; the app never needs it.
+- **Docs:** they no longer say certificates "aren't verified" (they're remembered on first use).
+
+**Testing:**
+- 46 unit tests, 5 of them new. Undoing three of the fixes made exactly three tests fail, so the tests do catch these bugs.
+- On the emulator:
+  - the password survives two rotations;
+  - Forget certificates asks first;
+  - switching to Wi-Fi logs in again within 4 s;
+  - a wrong password isn't retried on reopening, and Retry works.
+
+That last check found one more bug, now fixed: backgrounding had hidden the Retry button.
+
+**Not changed:**
+- Fahrenheit-configured controllers using the classic thermostat commands. This is unconfirmed; the app assumes Celsius, as aiovantage does for `INVOKE`.
+- The README screenshot still shows the old title.

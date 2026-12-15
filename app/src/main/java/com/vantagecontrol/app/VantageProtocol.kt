@@ -153,7 +153,7 @@ internal fun friendlyError(e: Throwable, host: String, port: Int): Throwable = w
     is NoRouteToHostException -> VantageException("No route to $host. Is the phone on the home network?", e)
     is ConnectException -> VantageException("Can't connect to $host:$port (${socketReason(e)})", e)
     is SocketTimeoutException -> VantageException("Timed out talking to $host:$port", e)
-    is SSLException -> VantageException("TLS failed on $host:$port. Try turning TLS off in settings.", e)
+    is SSLException -> VantageException("Encrypted connection to $host:$port failed (${socketReason(e)})", e)
     is IOException -> VantageException("Network error with $host:$port (${socketReason(e)})", e)
     else -> e
 }
@@ -323,7 +323,19 @@ class ConfigClient(
     suspend fun fetchObjects(types: List<String>): List<VObject> = withContext(Dispatchers.IO) {
         ensureConnected()
         val out = LinkedHashMap<Int, VObject>()
-        for (master in listOf<Int?>(null) + peers) fetchFrom(types, master, out)
+        fetchFrom(types, null, out)
+        for (master in peers) {
+            try {
+                fetchFrom(types, master, out)
+            } catch (e: LoginException) {
+                throw e
+            } catch (e: CertificateChangedException) {
+                throw e
+            } catch (e: Exception) {
+                // One misbehaving controller shouldn't lose the others' objects.
+                reset()
+            }
+        }
         out.values.toList()
     }
 
@@ -342,8 +354,8 @@ class ConfigClient(
                         "<WholeObject>true</WholeObject></call></GetFilterResults>",
                     master,
                 )
+                if (!resp.contains("<Object", ignoreCase = false)) break // no more objects
                 val batch = parseObjects(resp)
-                if (batch.isEmpty()) break
                 batch.forEach { out.putIfAbsent(it.vid, it) }
             }
         } finally {
@@ -497,7 +509,12 @@ class CommandClient(
         }
         if (s.username.isNotEmpty()) {
             val r = send("LOGIN ${quote(s.username)} ${quote(s.password)}")
-            if (r.startsWith("R:ERROR")) throw LoginException()
+            // 23 = login failed, 21 = login required. Other errors (e.g. a controller still booting) are retried.
+            when (commandErrorCode(r)) {
+                null -> {}
+                21, 23 -> throw LoginException()
+                else -> throw VantageException("Login refused: ${describeCommandError(r)}")
+            }
         } else {
             // Same check aiovantage uses: VERSION fails with code 21 when a login is required.
             val r = send("VERSION")
@@ -507,7 +524,7 @@ class CommandClient(
 
     /** True if [line] is a late reply to a timed-out command (see [orphans]). */
     private fun takenByOrphan(line: String, matchesPending: Boolean): Boolean = synchronized(orphans) {
-        val now = System.currentTimeMillis()
+        val now = System.nanoTime() / 1_000_000
         while (orphans.isNotEmpty() && orphans.first() < now) orphans.removeFirst()
         if (orphans.isEmpty()) return false
         when {
@@ -560,7 +577,7 @@ class CommandClient(
                 write(line)
                 withTimeoutOrNull(timeoutMs) { d.await() }
                     ?: run {
-                        synchronized(orphans) { orphans.addLast(System.currentTimeMillis() + ORPHAN_MS) }
+                        synchronized(orphans) { orphans.addLast(System.nanoTime() / 1_000_000 + ORPHAN_MS) }
                         throw VantageException("No reply to ${line.substringBefore(' ')}")
                     }
             } finally {

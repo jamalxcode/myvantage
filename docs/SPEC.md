@@ -68,7 +68,7 @@ The controller exposes two TCP services. The app uses both.
 - **Connect timeout:** 10 s. The TLS handshake is also bounded by 10 s.
 - **TCP:** keepalive and `TCP_NODELAY` are enabled.
 - **TLS:**
-  - The server certificate is **not verified**, because controllers use self-signed certificates (aiovantage does the same).
+  - Controllers use self-signed certificates, so there is no certificate-authority check (aiovantage does the same). Instead the certificate is **remembered on first use** and must match afterwards (§2.2a).
   - Every TLS protocol version the phone supports is enabled, including 1.0/1.1 for older firmware.
 - **Read limit:** 16 MiB per reply. A larger reply is an error.
 
@@ -89,8 +89,9 @@ Both apps:
 - Later connections must present the same certificate. A different one raises **CertificateChangedException**:
   - the session stops retrying and shows *"The controller at ⟨host⟩:⟨port⟩ presented a different security certificate than before…"*;
   - in Auto mode this never causes a fallback to plain text.
-- **Forget certificates** in Settings (shown once a certificate is remembered) clears the fingerprints and the TLS-confirmed addresses. Use it only when the controller was replaced or reset.
+- **Forget certificates** in Settings (shown once a certificate is remembered, and confirmed in a dialog) clears the fingerprints and the TLS-confirmed addresses. Use it only when the controller was replaced or reset.
 - A mismatch on either port stops the session, including the config port during a background refresh.
+- Saving settings for a **different controller** (the home address, or for RemoteVantage without one the remote address, changes) forgets the certificates too, since a new controller has a new certificate.
 - Fingerprints are stored per port, not per address: the home and remote addresses reach the same controller, so a certificate learned at home also protects remote connections.
 
 ### 2.3 ACI (config) service
@@ -108,12 +109,13 @@ Each request is one XML document. Its reply ends with the matching closing tag (
 
 **Object listing** (per category):
 1. `OpenFilter` with the object types, e.g. `<IConfiguration><OpenFilter><call><Objects><ObjectType>Load</ObjectType>…</Objects></call></OpenFilter></IConfiguration>`. The reply's `<return>` is the filter handle.
-2. `GetFilterResults` with the fields in aiovantage's order: `<call><hFilter>h</hFilter><Count>50</Count><WholeObject>true</WholeObject></call>`. This repeats until a page has no objects, up to 2,000 pages.
+2. `GetFilterResults` with the fields in aiovantage's order: `<call><hFilter>h</hFilter><Count>50</Count><WholeObject>true</WholeObject></call>`. This repeats until a page contains no `<Object` element at all, up to 2,000 pages. A page whose objects are all malformed doesn't end the listing.
 3. `CloseFilter` with the handle, sent even after an error, as long as the connection is still open.
 4. **Multiple controllers:**
    - Steps 1–3 run first on the connected controller, then on each peer.
    - Requests to a peer start with `<?Master n?>`; replies may start with `<?Master n?>` too.
    - An object returned by more than one controller is kept once (first copy wins).
+   - If one peer fails, its objects are skipped and the others are kept.
 
 **Object parsing**
 - Each `<Object>…</Object>` is parsed separately with SAX, so a malformed object is skipped instead of failing the page.
@@ -180,7 +182,7 @@ Each request is one XML document. Its reply ends with the matching closing tag (
 
 | Step | Command | Expected |
 |---|---|---|
-| Login (if username set) | `LOGIN "user" "pass"` (quotes doubled inside values) | Any `R:ERROR` raises **LoginException** |
+| Login (if username set) | `LOGIN "user" "pass"` (quotes doubled inside values) | `R:ERROR:23` (login failed) or `:21` raises **LoginException**; any other error (e.g. a controller still starting up) is an ordinary, retried failure |
 | Login check (no username) | `VERSION` | Error 21 raises **LoginException** |
 | Subscribe | `STATUS LOAD`, `STATUS BLIND`, `STATUS THERMOP`, `STATUS THERMFAN`, `STATUS TEMP` | An error is logged only |
 | Keepalive, every 60 s | `ECHO`, or `VERSION` if `ECHO` gets no reply or an error once | A reply within 5 s |
@@ -256,10 +258,10 @@ App hidden ──► session cancelled, sockets closed, state Idle
 ```
 - **Only while visible.** Sessions run only while the app is visible (`ProcessLifecycleOwner`). Going to the background closes the sockets.
 - **Backoff:** retries wait 1 s, doubling to at most 30 s, and reset after a session reaches Connected. A retry tap or a network change wakes the wait early.
-- **Login errors stop retrying.** The state becomes `Error(retrying = false)` until the user taps Retry or changes settings.
+- **Login and certificate errors stop retrying.** The state becomes `Error(retrying = false)` and stays on screen, also after the app is reopened. Nothing retries it (not reopening, not tapping a control) until the user taps Retry, saves settings, or forgets certificates.
 - **Network:** the app follows the phone's *default* network.
   - If that network is lost, the session is closed at once.
-  - If it changes (e.g. Wi-Fi to mobile data), the session reconnects at once.
+  - If it changes (e.g. Wi-Fi to mobile data), or comes back after being lost, the whole session is restarted at once, even mid-login or mid-configuration, with the backoff reset.
 - **Cancelling a session** closes its sockets, which unblocks any blocking read.
 
 ### 3.1a Home or away (RemoteVantage)
@@ -284,7 +286,7 @@ A network change (e.g. arriving home and joining Wi-Fi) reconnects at once, so t
 **Router setup.** The remote address must forward the controller's ports. Forward **2010 and 3010** (encrypted). If only 2001/3001 are forwarded, Auto mode connects unencrypted, and the password and all traffic cross the internet in plain text. A VPN to the home network avoids forwarding entirely.
 
 ### 3.2 Device list and cache
-- **Cache:** after a fully successful config read, the device list (vid, name, area, kind, type, relay) is cached as JSON, keyed by host.
+- **Cache:** after a fully successful config read, the device list (vid, name, area, kind, type, relay) is cached as JSON, keyed by the controller (the home address, or for RemoteVantage without one, the remote address).
 - **Start-up:** the cache is shown immediately. With a cache, controls are enabled as soon as host commands log in. Without one, they're enabled once the config has been read.
 - **Per-category fallback:** each category is fetched on its own. A failed category falls back to its cached entries, and a "partial configuration" notice is shown. If nothing at all could be fetched and there's no cache, the session fails and retries.
 - **Background refresh:** if the refresh fails, the cached list stays and the user sees a notice. Devices that are new after the refresh get their levels read.
@@ -292,8 +294,8 @@ A network change (e.g. arriving home and joining Wi-Fi) reconnects at once, so t
 
 ### 3.3 Optimistic updates
 - **Loads:** the new level shows at once. If the controller returns `R:ERROR`, or the command fails, the old level is restored, but only if the level on screen is still the optimistic one.
-- **Thermostats:** the change shows at once and is rolled back the same way. 1.5 s after the command, the thermostat is read back.
-- **Thermostat polls:** a poll result is discarded if the user changed that thermostat while it was being read.
+- **Thermostats:** the change shows at once and is rolled back the same way, field by field: only the changed value is restored, so a room-temperature update in between doesn't block the undo. 1.5 s after the command, the thermostat is read back.
+- **Thermostat polls:** a poll result is discarded if the user changed that thermostat, or a status event for it arrived, while it was being read.
 - **Not optimistic:** groups, blinds and scenes show their result from status events.
 
 ### 3.4 Thermostat polling
@@ -343,7 +345,7 @@ It has buttons to reconnect and to open Settings.
 
 **Settings**
 - Find controllers (mDNS)
-- Host
+- Host (RemoteVantage: home address, optional, and remote address, required)
 - Username
 - Password, with a show/hide toggle
 - Encryption: Auto / TLS / Plain
@@ -357,7 +359,7 @@ It has buttons to reconnect and to open Settings.
 **Host input** accepts `192.168.1.2`, `host:port`, `https://host/…` and `[IPv6]:port`, and keeps only the host.
 
 **Launch and theme**
-- Launcher: an adaptive icon (house with a lit bulb, monochrome layer for themed icons), named **MyVantage**.
+- Launcher: an adaptive icon (house with a lit bulb, monochrome layer for themed icons), named **MyVantage** (blue) or **RemoteVantage** (green).
 - The launch window follows light or dark mode.
 
 ---
@@ -375,7 +377,7 @@ It has buttons to reconnect and to open Settings.
   - If the encrypted store can't be read, it is reset.
   - If it can't be created at all, settings live in memory for the session, and the user is told.
   - Settings load off the main thread.
-- **Network security:** cleartext is allowed (plain ports on the LAN); TLS certificates aren't verified (§2.1).
+- **Network security:** the app uses raw sockets only; the network security config forbids cleartext HTTP, which the app never needs. Controller certificates are remembered on first use (§2.2a).
 - **No other traffic:** the app makes no internet requests and has no analytics.
 
 ---
@@ -383,7 +385,7 @@ It has buttons to reconnect and to open Settings.
 ## 6. Quality
 
 ### 6.1 Automated tests (`app/src/test`, run in CI before every release)
-41 JVM tests run the real clients over real sockets against scripted fake controllers:
+46 JVM tests run the real clients over real sockets against scripted fake controllers:
 - **Config client:**
   - login, missing or required credentials;
   - paging, malformed objects, element order;
