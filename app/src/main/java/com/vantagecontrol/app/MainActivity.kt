@@ -23,6 +23,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -56,6 +57,8 @@ fun App(vm: VantageViewModel = viewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val state by vm.state.collectAsStateWithLifecycle()
     val devices by vm.devices.collectAsStateWithLifecycle()
+    val route by vm.route.collectAsStateWithLifecycle()
+    val hasPins by vm.hasPins.collectAsStateWithLifecycle()
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var tab by rememberSaveable { mutableStateOf(Tab.Lights) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -72,7 +75,10 @@ fun App(vm: VantageViewModel = viewModel()) {
 
     if (showSettings || settings == null) {
         if (settings != null) BackHandler { showSettings = false }
-        SettingsScreen(settings, snackbar, onCancel = if (settings != null) ({ showSettings = false }) else null) {
+        SettingsScreen(
+            settings, snackbar, hasPins, onForget = { vm.forgetCertificates() },
+            onCancel = if (settings != null) ({ showSettings = false }) else null,
+        ) {
             vm.save(it); showSettings = false
         }
         return
@@ -84,12 +90,19 @@ fun App(vm: VantageViewModel = viewModel()) {
             TopAppBar(
                 title = {
                     Column {
-                        Text("Vantage")
+                        Text(stringResource(R.string.app_name))
                         Text(
                             when (val s = state) {
                                 ConnState.Idle -> "Paused"
                                 is ConnState.Connecting -> s.step
-                                ConnState.Connected -> "Connected · ${settings?.host}"
+                                ConnState.Connected -> route.let { r ->
+                                    when {
+                                        r == null -> "Connected"
+                                        !BuildConfig.REMOTE -> "Connected · ${r.host}"
+                                        else -> "Connected ${if (r.away) "remotely" else "at home"} · ${r.host}" +
+                                            if (r.away && !r.tls) " · unencrypted" else ""
+                                    }
+                                }
                                 is ConnState.Error -> if (s.retrying) "Offline · retrying" else "Offline"
                             },
                             style = MaterialTheme.typography.labelSmall,
@@ -342,10 +355,13 @@ private fun ConsoleScreen(vm: VantageViewModel, enabled: Boolean) {
 private fun SettingsScreen(
     current: SavedSettings?,
     snackbar: SnackbarHostState,
+    hasPins: Boolean,
+    onForget: () -> Unit,
     onCancel: (() -> Unit)?,
     onSave: (SavedSettings) -> Unit,
 ) {
     var host by rememberSaveable { mutableStateOf(current?.host ?: "") }
+    var remoteHost by rememberSaveable { mutableStateOf(current?.remoteHost ?: BuildConfig.DEFAULT_REMOTE_HOST) }
     var user by rememberSaveable { mutableStateOf(current?.username ?: "") }
     var pass by remember { mutableStateOf(current?.password ?: "") } // not saveable: Bundles aren't encrypted
     var tls by rememberSaveable { mutableStateOf(current?.tlsMode ?: TlsMode.AUTO) }
@@ -373,9 +389,14 @@ private fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("Controller", style = MaterialTheme.typography.headlineSmall)
-            Text("Your phone must be on the same network as the Vantage InFusion controller. " +
-                "A fixed IP (DHCP reservation) for the controller is recommended.",
-                style = MaterialTheme.typography.bodySmall)
+            Text(
+                if (BuildConfig.REMOTE) "At home (on Wi-Fi) the app connects to the home address directly. " +
+                    "Away, or if the home address doesn't answer, it uses the remote address over the internet. " +
+                    "Your router must forward the controller's ports to it."
+                else "Your phone must be on the same network as the Vantage InFusion controller. " +
+                    "A fixed IP (DHCP reservation) for the controller is recommended.",
+                style = MaterialTheme.typography.bodySmall,
+            )
 
             OutlinedButton(onClick = { scan() }, enabled = !scanning) {
                 if (scanning) {
@@ -396,8 +417,14 @@ private fun SettingsScreen(
                 )
             }
 
-            OutlinedTextField(host, { host = it }, Modifier.fillMaxWidth(), label = { Text("IP address / hostname") },
+            OutlinedTextField(host, { host = it }, Modifier.fillMaxWidth(),
+                label = { Text(if (BuildConfig.REMOTE) "Home address (optional)" else "IP address / hostname") },
                 singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next))
+            if (BuildConfig.REMOTE) {
+                OutlinedTextField(remoteHost, { remoteHost = it }, Modifier.fillMaxWidth(),
+                    label = { Text("Remote address (public IP or name)") },
+                    singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next))
+            }
             OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Username (if required)") },
                 singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next))
             OutlinedTextField(pass, { pass = it }, Modifier.fillMaxWidth(), label = { Text("Password") }, singleLine = true,
@@ -428,8 +455,19 @@ private fun SettingsScreen(
                 style = MaterialTheme.typography.labelSmall,
             )
 
+            if (hasPins) {
+                Text("Security certificate", style = MaterialTheme.typography.titleSmall)
+                Text("The controller's certificate is remembered, and a different one is refused. " +
+                    "Forget it only if the controller was replaced or reset.", style = MaterialTheme.typography.labelSmall)
+                OutlinedButton(onClick = onForget) { Text("Forget certificates") }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = normalizeHost(host).isNotEmpty(), onClick = { onSave(SavedSettings(host, user, pass, tls)) }) {
+                val remote = if (BuildConfig.REMOTE) remoteHost else ""
+                Button(
+                    enabled = normalizeHost(host).isNotEmpty() || normalizeHost(remote).isNotEmpty(),
+                    onClick = { onSave(SavedSettings(host, user, pass, tls, remote)) },
+                ) {
                     Text("Save & connect")
                 }
                 if (onCancel != null) OutlinedButton(onClick = onCancel) { Text("Cancel") }

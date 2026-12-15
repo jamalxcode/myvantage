@@ -61,9 +61,14 @@
 27. **Write the spec from the code, then check it against the code.** Writing from memory produced three wrong error-code descriptions; a second pass against the source caught them.
 28. **Refresh every doc when one changes.** Adding the spec showed the README had drifted: its architecture list, session order and test command still described older versions.
 29. **A pasted image is not a file.** Images pasted into the chat can't be saved into the repo. Anything that must ship (an icon, a screenshot) has to be given as a file on disk.
+30. **Make the simulator answer everything the real device answers.** The fake controller ignored `GetSysInfo`, so every first connection waited 30 s for a timeout. It looked like an app bug until the log showed the unanswered request.
+31. **Build a variant as a product flavor, not a copy.** RemoteVantage is the same code with a flag, so every fix lands in both apps. MyVantage keeps its original app id, so it still updates in place.
+32. **Trust on first use needs an escape hatch.** Remembering the controller's certificate stops impersonation, but a replaced controller would lock the app out forever without a "Forget certificates" button.
+33. **Remote access is a router problem first.** Forwarding only some ports gives an app that can list devices but not control them, while still exposing the system. Forward the encrypted pair (2010 and 3010) or use a VPN.
 
 ## Next time / ideas
 
+- Confirm RemoteVantage from outside the house, once the router forwards 2010 and 3010.
 - Confirm the thermostat on the real CC-STAT. If any value stays "—", the Console tab shows which `Thermostat.Get…` call returned `R:ERROR`.
 - Possible features:
   - Fan speeds on HVAC gateway zones (aiovantage's `FanInterface`)

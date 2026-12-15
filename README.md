@@ -1,10 +1,15 @@
-# MyVantage
+# MyVantage & RemoteVantage
 
 A native Android app for controlling a **Vantage InFusion** lighting system directly over your local network. No cloud and no Home Assistant needed. It targets controllers on **3.x firmware** (e.g. 3.6.0.7), and the protocol it uses goes back to 2.x.
 
 ## ⬇️ Download
 
-**[Download the latest APK](https://github.com/jamalxcode/myvantage/releases/latest/download/VantageControl.apk)**
+| App | For | Download |
+|---|---|---|
+| **MyVantage** | Control at home, on the same network as the controller | **[VantageControl.apk](https://github.com/jamalxcode/myvantage/releases/latest/download/VantageControl.apk)** |
+| **RemoteVantage** | Control from anywhere: directly at home, over the internet when away | **[remotevantage.apk](https://github.com/jamalxcode/myvantage/releases/latest/download/remotevantage.apk)** |
+
+The two apps install side by side (RemoteVantage has a green icon).
 
 All versions are on the [releases page](https://github.com/jamalxcode/myvantage/releases). Every push to `main` builds and publishes a new release automatically.
 
@@ -20,10 +25,10 @@ Needs Android 8.0 (API 26) or newer.
 
 | | |
 |---|---|
-| Latest app code | **v1.0.10** (later releases are documentation-only rebuilds of the same code) |
+| Apps | MyVantage and RemoteVantage, built together on every release |
 | Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
-| Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller |
-| Automated tests | 37, run by CI before every release |
+| Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage |
+| Automated tests | 41, run by CI before every release |
 
 <img src="docs/climate-tab.png" alt="Climate tab" width="280" align="right">
 
@@ -42,12 +47,28 @@ Needs Android 8.0 (API 26) or newer.
 - **Clear errors:** controller error codes (e.g. "object is offline", "login required") are shown as messages. If a command fails, the switch or slider goes back to where it was.
 - Credentials are stored with `EncryptedSharedPreferences` (backed by the Android Keystore) and are left out of cloud backup and device-to-device transfer.
 
+- **Remembers the controller's certificate:** the first encrypted connection saves it, and a different one is refused, so nobody can impersonate the controller.
+
+### RemoteVantage
+
+- **Home or away, automatically.** On Wi-Fi it tries the controller's home address first; if that doesn't answer (or you're on someone else's Wi-Fi) it uses the remote address. On mobile data it goes straight to the remote address. The top bar says *Connected at home* or *Connected remotely*.
+- **Encrypted when possible.** Auto tries the encrypted ports first and falls back to unencrypted only if they don't answer; the top bar then says *unencrypted*.
+- **Tuned for mobile data:** longer timeouts, and keepalives every 30 s so the carrier doesn't drop the connection.
+- The remote address is preset and can be changed in Settings.
+
 ## Setup
 
 1. Put your phone on the same network as the controller.
 2. Tap **Find controllers**, or type the controller's IP. A DHCP reservation (fixed IP) for the controller is recommended.
 3. Enter a username and password if your project has authentication turned on. A non-admin user needs the **Read State**, **Write State** and **Read Config** permissions in Design Center.
 4. Leave **Encryption** on **Auto**.
+
+**Remote access (RemoteVantage).** Your router must pass the controller's ports through to it from the internet:
+- **Recommended:** forward **2010 and 3010** (encrypted) to the controller. Turn on authentication in Design Center and use a strong password.
+- **Avoid** forwarding 2001/3001: everything, including the password, then crosses the internet unencrypted.
+- **Alternative:** a VPN to your home network (e.g. WireGuard or Tailscale). Then nothing is forwarded; use MyVantage, or RemoteVantage with the controller's home address.
+- In RemoteVantage, enter the controller's home address (optional, for direct connection at home) and check the remote address.
+- Use the app at home first: the controller's certificate is then remembered on your own network.
 
 ## Design
 
@@ -109,7 +130,10 @@ app/src/main/java/com/vantagecontrol/app/
 ├── SettingsStore.kt     Encrypted credentials (crash-safe) + saved device list
 ├── Discovery.kt         mDNS controller discovery (NsdManager)
 └── MainActivity.kt      Jetpack Compose UI (Material 3): Lights / Blinds / Climate / Scenes / Console + Settings
+app/src/remote/res/      RemoteVantage's icon colour
 ```
+
+- **Two apps, one code base:** Gradle product flavors `home` (MyVantage, `com.vantagecontrol.app`) and `remote` (RemoteVantage, `com.vantagecontrol.remote`). `BuildConfig.REMOTE` turns on the remote address, home/away routing and the mobile tuning.
 
 - **Kotlin + Jetpack Compose + coroutines**, a single activity, and one `AndroidViewModel`.
 - `CommandClient` runs a reader coroutine. Each `R:` reply is matched to the command waiting for it (commands go one at a time behind a mutex, with a 10 s timeout). Unsolicited `S:`/`EL:` lines go to a `SharedFlow` that updates device state.
@@ -134,13 +158,15 @@ app/src/main/java/com/vantagecontrol/app/
 | Late reply to a timed-out command | Timed-out commands are remembered for 10 s, so their late replies and errors are never taken as the answer to the next command. |
 | Phone switches network (e.g. Wi-Fi to mobile data) | Reconnects at once on the new network. |
 | Controller refuses a thermostat `INVOKE` | Falls back to the classic thermostat commands and keeps using them for that thermostat. |
+| Controller's certificate changes (possible interception) | Refuses to connect and explains why; never falls back to unencrypted. **Forget certificates** in Settings accepts a replaced controller. |
+| RemoteVantage on someone else's Wi-Fi | The home address doesn't answer (or has the wrong certificate), so it uses the remote address. |
 | App goes to the background | Disconnects (no battery drain or stale sockets), and reconnects when you return. |
 | Encrypted storage can't be read (Keystore reset) | Resets it instead of crashing, so you re-enter the settings. |
 | A newline in a console command | Removed, so one typed command can't send several. |
 
 ### Tests
 
-`app/src/test` has 37 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
+`app/src/test` has 41 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
 - login success, failure and "required" (including a controller that hangs up)
 - paging through objects, malformed objects, and systems with several controllers
 - dropped connections, silent controllers and timeouts
@@ -148,11 +174,12 @@ app/src/main/java/com/vantagecontrol/app/
 - late replies and late errors after a timeout
 - error codes and command injection
 - thermostat value parsing (numbers or names, fixed-point temperatures)
+- certificate remembering and refusal
 
 CI runs them before every release:
 
 ```bash
-./gradlew testReleaseUnitTest
+./gradlew testHomeReleaseUnitTest testRemoteReleaseUnitTest
 ```
 
 ### Known limitations / not yet tested
@@ -167,7 +194,7 @@ CI runs them before every release:
 
 ## Project docs
 
-- [docs/SPEC.md](docs/SPEC.md): the full specification. It covers scope, both controller protocols message by message, timeouts and limits, app behaviour, UI, data and security, tests, and the release process.
+- [docs/SPEC.md](docs/SPEC.md): the full specification of both apps. It covers scope, both controller protocols message by message, timeouts and limits, app behaviour, UI, data and security, tests, and the release process.
 - [docs/CONVERSATION.md](docs/CONVERSATION.md): how the app was built, request by request, with the decisions made along the way.
 - [docs/LESSONS-LEARNED.md](docs/LESSONS-LEARNED.md): what went wrong or surprised us, and what to do next time.
 - [tools/fake_vantage.py](tools/fake_vantage.py): a simulated controller for testing without the real one with `--tls`, `--no-echo` and `--classic-thermo` modes (see the spec, §6.2).
@@ -178,12 +205,13 @@ Requirements: JDK 17 and the Android SDK (platform 35).
 
 ```bash
 echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties
-./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleHomeDebug     # MyVantage:     app/build/outputs/apk/home/debug/app-home-debug.apk
+./gradlew assembleRemoteDebug   # RemoteVantage: app/build/outputs/apk/remote/debug/app-remote-debug.apk
 ```
 
 ### Releases & signing
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) runs on every push to `main`. It builds a signed release APK with version `1.0.<run number>`, then publishes it as GitHub release `v1.0.<run number>`, attached as `VantageControl.apk`. That's why the download link above always points to the newest build.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) runs on every push to `main`. It builds both signed release APKs with version `1.0.<run number>`, then publishes them as GitHub release `v1.0.<run number>`, attached as `VantageControl.apk` and `remotevantage.apk`. That's why the download links above always point to the newest build.
 
 Signing uses two repo secrets: `KEYSTORE_BASE64` (the base64-encoded `.jks`) and `KEYSTORE_PASSWORD` (key alias `myvantage`). Every release is signed with the same key, so updates install over each other. If the secrets are missing, the release job fails instead of publishing an APK that couldn't update the installed app.
 

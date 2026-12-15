@@ -2,6 +2,7 @@ package com.vantagecontrol.app
 
 import android.app.Application
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Network
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -123,6 +124,9 @@ fun normalizeHost(input: String): String {
     return h.removePrefix("[").removeSuffix("]")
 }
 
+/** Where the current session is connected: [away] means over the internet (the remote address). */
+data class Route(val host: String, val tls: Boolean, val away: Boolean)
+
 class VantageViewModel(app: Application) : AndroidViewModel(app) {
     /** Opened off the main thread (Keystore and decryption can be slow on some phones); see init. */
     @Volatile private var storeOrNull: SettingsStore? = null
@@ -140,6 +144,17 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _devices = MutableStateFlow<Map<Int, Device>>(emptyMap())
     val devices: StateFlow<Map<Int, Device>> = _devices
+
+    private val _route = MutableStateFlow<Route?>(null)
+    val route: StateFlow<Route?> = _route
+
+    /** Settings has a "Forget certificates" button while any are remembered. */
+    private val _hasPins = MutableStateFlow(false)
+    val hasPins: StateFlow<Boolean> = _hasPins
+
+    /** Over mobile data replies are slower: reads wait longer. */
+    @Volatile private var slowLink = false
+    private val readTimeoutMs: Long get() = if (slowLink) 6_000 else 3_000
 
     private val _log = MutableStateFlow<List<String>>(emptyList())
     val log: StateFlow<List<String>> = _log
@@ -191,9 +206,10 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             val (st, saved, cached) = withContext(Dispatchers.IO) {
                 val st = SettingsStore(app)
                 val saved = st.load()
-                Triple(st, saved, saved?.let { st.loadDevices(it.host) } ?: emptyMap())
+                Triple(st, saved, saved?.let { st.loadDevices(it.cacheKey) } ?: emptyMap())
             }
             storeOrNull = st
+            _hasPins.value = st.hasPins()
             _settings.value = saved
             _devices.value = cached
             _ready.value = true
@@ -212,13 +228,68 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
 
     fun save(s: SavedSettings) {
         if (storeOrNull == null) return
-        val clean = s.copy(host = normalizeHost(s.host), username = s.username.trim())
-        if (clean.host.isEmpty()) { notify("Enter the controller's IP address"); return }
-        val hostChanged = clean.host != _settings.value?.host
+        val clean = s.copy(host = normalizeHost(s.host), username = s.username.trim(), remoteHost = normalizeHost(s.remoteHost))
+        if (clean.host.isEmpty() && clean.remoteHost.isEmpty()) { notify("Enter the controller's IP address"); return }
+        val old = _settings.value
         store.save(clean)
         _settings.value = clean
-        if (hostChanged) _devices.value = store.loadDevices(clean.host)
+        if (clean.cacheKey != old?.cacheKey) _devices.value = store.loadDevices(clean.cacheKey)
         connect(force = true)
+    }
+
+    /** The controller was replaced or reset: accept its new certificate on the next connection. */
+    fun forgetCertificates() {
+        if (storeOrNull == null) return
+        store.forgetCertificates()
+        _hasPins.value = false
+        notify("Certificates forgotten; the next connection's certificate will be remembered")
+        connect(force = true)
+    }
+
+    /** True on Wi-Fi or Ethernet, where the controller's home address may be reachable directly. */
+    private fun onLocalNetwork(): Boolean = runCatching {
+        val cm = connectivity ?: return false
+        val caps = cm.getNetworkCapabilities(network ?: cm.activeNetwork) ?: return false
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }.getOrDefault(false)
+
+    /** TLS or plain for [host]. [probe] also checks the host answers, which detection does anyway. */
+    private suspend fun pickTls(saved: SavedSettings, host: String, timeoutMs: Int, probe: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            val pins = store.pins
+            when (saved.tlsMode) {
+                TlsMode.ON -> { if (probe) openSocket(host, 3010, true, timeoutMs, pins).close(); true }
+                TlsMode.OFF -> { if (probe) openSocket(host, 3001, false, timeoutMs).close(); false }
+                // TLS worked before: a failure now is an outage, not a reason to send the password in the clear.
+                TlsMode.AUTO -> if (store.tlsConfirmed(host)) {
+                    if (probe) openSocket(host, 3010, true, timeoutMs, pins).close()
+                    true
+                } else {
+                    detectTls(host, timeoutMs, pins).also { if (it) store.setTlsConfirmed(host) }
+                }
+            }.also { _hasPins.value = store.hasPins() }
+        }
+
+    /**
+     * Home or away. With a remote address (RemoteVantage): on Wi-Fi the home address is tried first,
+     * briefly; if it doesn't answer (or this is someone else's Wi-Fi) the remote address is used.
+     */
+    private suspend fun pickRoute(saved: SavedSettings): Route {
+        val home = saved.host
+        val remote = saved.remoteHost
+        if (remote.isEmpty()) return Route(home, pickTls(saved, home, 5_000, probe = false), away = false)
+        if (home.isNotEmpty() && onLocalNetwork()) {
+            _state.value = ConnState.Connecting("Looking for the controller at home…")
+            try {
+                return Route(home, pickTls(saved, home, 3_000, probe = true), away = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                appendLog("Not reachable at home (${e.message}); using the remote address")
+            }
+        }
+        _state.value = ConnState.Connecting("Connecting remotely…")
+        return Route(remote, pickTls(saved, remote, 15_000, probe = false), away = true)
     }
 
     /** Starts a session if none is running. [force] restarts it (e.g. the user tapped retry). */
@@ -246,6 +317,10 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 runSession(s) { reachedConnected = true }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: CertificateChangedException) {
+                _state.value = ConnState.Error(e.message ?: "Certificate changed", retrying = false)
+                appendLog("! ${e.message}")
+                return
             } catch (e: LoginException) {
                 _state.value = ConnState.Error(e.message ?: "Login failed", retrying = false)
                 appendLog("! ${e.message}")
@@ -264,18 +339,19 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun runSession(saved: SavedSettings, onConnected: () -> Unit) = coroutineScope {
         _state.value = ConnState.Connecting("Finding controller…")
-        val useTls = when (saved.tlsMode) {
-            TlsMode.ON -> true
-            TlsMode.OFF -> false
-            TlsMode.AUTO -> if (store.tlsConfirmed(saved.host)) {
-                true // TLS worked before: a failure now is an outage, not a reason to send the password in the clear
-            } else {
-                withContext(Dispatchers.IO) { detectTls(saved.host) }.also { if (it) store.setTlsConfirmed(saved.host) }
-            }
-        }
-        val s = ConnectionSettings(saved.host, saved.username, saved.password, useTls)
+        _route.value = null
+        val route = pickRoute(saved)
+        val useTls = route.tls
+        // Over the internet (mobile data): longer connect and reply timeouts, and keepalives often
+        // enough that carrier NAT doesn't drop the idle connection.
+        slowLink = route.away
+        val s = ConnectionSettings(
+            route.host, saved.username, saved.password, useTls, pins = store.pins,
+            connectTimeoutMs = if (route.away) 20_000 else 10_000,
+        )
         useClassic.clear()
-        appendLog("Connecting to ${s.host} (${if (useTls) "TLS" else "plain"})")
+        appendLog("Connecting to ${s.host} (${if (useTls) "TLS" else "plain"}${if (route.away) ", remote" else ""})")
+        if (route.away && !useTls) appendLog("! Remote connection is unencrypted: forward ports 2010/3010 to use TLS")
 
         val cfg = ConfigClient(s)
         var client: CommandClient? = null
@@ -286,7 +362,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             // Host commands first: with a saved device list the controls work as soon as we're logged
             // in, and the configuration is refreshed in the background. Without one, wait for it.
             _state.value = ConnState.Connecting("Logging in…")
-            val c = CommandClient(s, this)
+            val c = if (route.away) CommandClient(s, this, readTimeoutMs = 90_000, replyTimeoutMs = 15_000)
+                else CommandClient(s, this)
             client = c
             launch { c.events.collect { handleEvent(it) } }
             c.connect()
@@ -299,7 +376,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
 
             /** Loads the configuration; returns the devices that weren't in the list before. */
             suspend fun refreshConfig(): List<Device> {
-                val objects = loadConfig(cfg, s.host)
+                val objects = loadConfig(cfg, saved.cacheKey)
                 cfg.close()
                 // Keep levels we already know so the UI doesn't flicker back to "—".
                 val known = _devices.value
@@ -308,6 +385,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 return objects.values.filter { it.vid !in known }
             }
 
+            _route.value = route
             val cached = _devices.value.values.toList()
             if (cached.isEmpty()) {
                 _state.value = ConnState.Connecting("Reading configuration…")
@@ -350,10 +428,10 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             // otherwise a quiet house would hit the read timeout and reconnect every two minutes.
             var keepalive = "ECHO"
             while (true) {
-                val lost = withTimeoutOrNull(60_000) { c.disconnected.await() }
+                val lost = withTimeoutOrNull(if (route.away) 30_000L else 60_000L) { c.disconnected.await() }
                 if (lost != null) throw VantageException("Connection lost: ${lost.message ?: lost.javaClass.simpleName}")
                 // Waits for the reply so a late reply can't be taken as another command's answer.
-                val r = try { c.send(keepalive, timeoutMs = 5_000) } catch (e: VantageException) { null }
+                val r = try { c.send(keepalive, timeoutMs = if (route.away) 10_000 else 5_000) } catch (e: VantageException) { null }
                 if (keepalive == "ECHO" && (r == null || r.startsWith("R:ERROR")) && c.isOpen) {
                     appendLog("Controller didn't answer ECHO; using VERSION as keepalive")
                     keepalive = "VERSION"
@@ -447,7 +525,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             for (d in list) {
                 if (misses >= 3 || !c.isOpen) return
                 val r = try {
-                    c.send(request(d.vid), timeoutMs = 3_000)
+                    c.send(request(d.vid), timeoutMs = readTimeoutMs)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -475,7 +553,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         suspend fun ask(cmd: String, parse: (String) -> String?): String? {
             if (silent) return null
             return try {
-                val r = c.send(cmd, timeoutMs = 3_000)
+                val r = c.send(cmd, timeoutMs = readTimeoutMs)
                 if (r.startsWith("R:ERROR")) null else parse(r)
             } catch (e: CancellationException) {
                 throw e

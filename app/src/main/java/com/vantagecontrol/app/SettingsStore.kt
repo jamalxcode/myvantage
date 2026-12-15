@@ -15,7 +15,13 @@ data class SavedSettings(
     val username: String,
     val password: String,
     val tlsMode: TlsMode = TlsMode.AUTO,
-)
+    /** RemoteVantage only: the address used away from home (e.g. a public IP). Empty = home only. */
+    val remoteHost: String = "",
+) {
+    /** The controller's identity for the device cache: the home address, else the remote one. */
+    val cacheKey: String get() = host.ifEmpty { remoteHost }
+    override fun toString() = "SavedSettings(host=$host, remoteHost=$remoteHost, user=$username, tls=$tlsMode)"
+}
 
 /**
  * Credentials live in EncryptedSharedPreferences. That can fail (Keystore key lost after a
@@ -54,13 +60,15 @@ class SettingsStore(private val ctx: Context) {
     fun load(): SavedSettings? {
         val p = secure ?: return memory
         return try {
-            val host = p.getString("host", null)?.takeIf { it.isNotBlank() } ?: return null
+            val host = p.getString("host", "") ?: ""
+            val remote = p.getString("remoteHost", "") ?: ""
+            if (host.isBlank() && remote.isBlank()) return null
             val mode = when {
                 p.contains("tlsMode") -> runCatching { TlsMode.valueOf(p.getString("tlsMode", "AUTO")!!) }.getOrDefault(TlsMode.AUTO)
                 p.contains("tls") -> if (p.getBoolean("tls", true)) TlsMode.ON else TlsMode.OFF // v1.0.x settings
                 else -> TlsMode.AUTO
             }
-            SavedSettings(host, p.getString("user", "") ?: "", p.getString("pass", "") ?: "", mode)
+            SavedSettings(host, p.getString("user", "") ?: "", p.getString("pass", "") ?: "", mode, remote)
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't read settings", e)
             null
@@ -72,14 +80,34 @@ class SettingsStore(private val ctx: Context) {
         val p = secure ?: return
         runCatching {
             p.edit().clear().putString("host", s.host).putString("user", s.username)
-                .putString("pass", s.password).putString("tlsMode", s.tlsMode.name).apply()
+                .putString("pass", s.password).putString("tlsMode", s.tlsMode.name)
+                .putString("remoteHost", s.remoteHost).apply()
         }.onFailure { Log.w(TAG, "Couldn't save settings", it) }
     }
 
-    /** True once TLS has worked for [host]; AUTO mode then stays on TLS. */
-    fun tlsConfirmed(host: String) = cache.getString("tlsHost", null) == host
+    /** True once TLS has worked for [host]; AUTO mode then stays on TLS. Kept per address (home and remote). */
+    fun tlsConfirmed(host: String) =
+        cache.getString("tlsHost", null) == host || host in (cache.getStringSet("tlsHosts", null) ?: emptySet())
 
-    fun setTlsConfirmed(host: String) { cache.edit().putString("tlsHost", host).apply() }
+    fun setTlsConfirmed(host: String) {
+        val set = (cache.getStringSet("tlsHosts", null) ?: emptySet()) + host
+        cache.edit().putStringSet("tlsHosts", set).apply()
+    }
+
+    /** Remembered controller certificates (trust on first use). No secrets: fingerprints are public. */
+    val pins: CertPins = object : CertPins {
+        override fun get(key: String) = cache.getString("pin:$key", null)
+        override fun put(key: String, fingerprint: String) { cache.edit().putString("pin:$key", fingerprint).apply() }
+    }
+
+    fun hasPins() = cache.all.keys.any { it.startsWith("pin:") }
+
+    /** Forgets remembered certificates and which addresses use TLS (controller replaced or moved). */
+    fun forgetCertificates() {
+        val e = cache.edit()
+        cache.all.keys.filter { it.startsWith("pin:") }.forEach { e.remove(it) }
+        e.remove("tlsHost").remove("tlsHosts").apply()
+    }
 
     /** Last device list fetched from [host], so the app has something to show when offline. */
     fun loadDevices(host: String): Map<Int, Device> = try {

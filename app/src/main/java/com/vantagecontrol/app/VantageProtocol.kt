@@ -55,6 +55,38 @@ class LoginException(
         "Write State and Read Config permissions in Design Center.",
 ) : VantageException(msg)
 
+/**
+ * The controller's TLS certificate isn't the one seen before. Controllers use self-signed
+ * certificates, so the app remembers the first one (trust on first use) and refuses a different
+ * one: it could be someone intercepting the connection. Retrying won't help, so the session stops.
+ */
+class CertificateChangedException(host: String, port: Int) : VantageException(
+    "The controller at $host:$port presented a different security certificate than before. " +
+        "If the controller was replaced or reset, tap Forget certificates in Settings. " +
+        "Otherwise someone may be intercepting the connection.",
+)
+
+/** Remembered certificate fingerprints, keyed by port (the app talks to one controller). */
+interface CertPins {
+    fun get(key: String): String?
+    fun put(key: String, fingerprint: String)
+}
+
+/** SHA-256 of a certificate, as hex. */
+internal fun fingerprint(der: ByteArray): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(der).joinToString("") { "%02x".format(it) }
+
+/**
+ * Trust on first use: remembers [fp] the first time, and afterwards accepts only the same one.
+ * Returns normally when the certificate is accepted.
+ */
+internal fun checkPin(pins: CertPins, host: String, port: Int, fp: String) {
+    val key = port.toString()
+    val known = pins.get(key)
+    if (known == null) pins.put(key, fp)
+    else if (!known.equals(fp, ignoreCase = true)) throw CertificateChangedException(host, port)
+}
+
 /** Host command error codes, from aiovantage's errors.py. */
 private val COMMAND_ERRORS = mapOf(
     4 to "invalid parameter",
@@ -89,6 +121,10 @@ data class ConnectionSettings(
     val useTls: Boolean = true,
     val configPort: Int = if (useTls) 2010 else 2001,
     val commandPort: Int = if (useTls) 3010 else 3001,
+    /** Remembered TLS certificates; null skips the check. */
+    val pins: CertPins? = null,
+    /** Connect and TLS handshake timeout. Longer over mobile data. */
+    val connectTimeoutMs: Int = 10_000,
 ) {
     // Never let the password end up in logs or crash reports.
     override fun toString() = "ConnectionSettings(host=$host, user=$username, tls=$useTls)"
@@ -137,7 +173,7 @@ private fun socketReason(e: Throwable): String {
     }
 }
 
-internal fun openSocket(host: String, port: Int, tls: Boolean, timeoutMs: Int = 10_000): Socket {
+internal fun openSocket(host: String, port: Int, tls: Boolean, timeoutMs: Int = 10_000, pins: CertPins? = null): Socket {
     val raw = Socket()
     try {
         raw.connect(InetSocketAddress(host, port), timeoutMs)
@@ -153,6 +189,11 @@ internal fun openSocket(host: String, port: Int, tls: Boolean, timeoutMs: Int = 
         runCatching { ssl.enabledProtocols = ssl.supportedProtocols.filter { it.startsWith("TLS") }.toTypedArray() }
         ssl.soTimeout = timeoutMs
         ssl.startHandshake()
+        if (pins != null) {
+            val cert = ssl.session.peerCertificates.firstOrNull()
+                ?: throw VantageException("The controller at $host:$port sent no certificate")
+            checkPin(pins, host, port, fingerprint(cert.encoded))
+        }
         return ssl
     } catch (e: Throwable) {
         runCatching { raw.close() }
@@ -207,7 +248,7 @@ class ConfigClient(
     private fun ensureConnected() {
         if (closed) throw VantageException("Config connection is closed")
         if (socket != null) return
-        val sock = openSocket(s.host, s.configPort, s.useTls)
+        val sock = openSocket(s.host, s.configPort, s.useTls, s.connectTimeoutMs, s.pins)
         if (closed) { runCatching { sock.close() }; throw VantageException("Config connection is closed") }
         sock.soTimeout = readTimeoutMs
         socket = sock
@@ -421,7 +462,7 @@ class CommandClient(
 
     suspend fun connect() {
         val sock = withContext(Dispatchers.IO) {
-            openSocket(s.host, s.commandPort, s.useTls).also {
+            openSocket(s.host, s.commandPort, s.useTls, s.connectTimeoutMs, s.pins).also {
                 // Stored before withContext returns: if the caller is cancelled now, close() still finds it.
                 socket = it
                 if (disconnected.isCompleted) { runCatching { it.close() }; throw VantageException("Closed") }
@@ -567,10 +608,12 @@ class CommandClient(
  * try the TLS host-command port first, then fall back to the plain one.
  * Returns true for TLS, false for plain; throws if neither is reachable.
  */
-fun detectTls(host: String, timeoutMs: Int = 5_000): Boolean {
+fun detectTls(host: String, timeoutMs: Int = 5_000, pins: CertPins? = null): Boolean {
     val tlsError = try {
-        openSocket(host, 3010, tls = true, timeoutMs = timeoutMs).close()
+        openSocket(host, 3010, tls = true, timeoutMs = timeoutMs, pins = pins).close()
         return true
+    } catch (e: CertificateChangedException) {
+        throw e // never fall back to plain text because a certificate looks wrong
     } catch (e: Throwable) { e }
     val plainError = try {
         openSocket(host, 3001, tls = false, timeoutMs = timeoutMs).close()

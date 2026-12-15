@@ -57,6 +57,8 @@ class ACI(socketserver.StreamRequestHandler):
                 if s.startswith("<ILogin>"):
                     ok = f"<User>{USER}</User>" in s and f"<Password>{PASS}</Password>" in s
                     self.wfile.write(f"<ILogin><Login><return>{str(ok).lower()}</return></Login></ILogin>\n".encode())
+                elif "<GetSysInfo>" in s:   # a single controller: no peers
+                    self.wfile.write(b"<IIntrospection><GetSysInfo><return><SysInfo><Peers></Peers></SysInfo></return></GetSysInfo></IIntrospection>\n")
                 elif "<OpenFilter>" in s:
                     h = len(filters) + 1
                     filters[h] = objects(re.findall(r"<ObjectType>(.*?)</ObjectType>", s))

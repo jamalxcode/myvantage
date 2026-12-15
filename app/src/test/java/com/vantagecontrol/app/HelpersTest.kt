@@ -70,3 +70,40 @@ class FriendlyErrorTest {
         assertEquals("4", o.fields["Parent.Position"])
     }
 }
+
+class CertPinTest {
+    private class MemPins : CertPins {
+        val map = HashMap<String, String>()
+        override fun get(key: String) = map[key]
+        override fun put(key: String, fingerprint: String) { map[key] = fingerprint }
+    }
+
+    @Test fun firstCertificateIsRemembered() {
+        val pins = MemPins()
+        checkPin(pins, "h", 3010, "aa11")
+        assertEquals("aa11", pins.map["3010"])
+        checkPin(pins, "h", 3010, "AA11") // same certificate, any case: accepted
+    }
+
+    @Test fun differentCertificateIsRefused() {
+        val pins = MemPins()
+        checkPin(pins, "h", 3010, "aa11")
+        try {
+            checkPin(pins, "h", 3010, "bb22")
+            org.junit.Assert.fail("expected CertificateChangedException")
+        } catch (e: CertificateChangedException) {
+            assertEquals("aa11", pins.map["3010"]) // the remembered one is kept
+        }
+    }
+
+    @Test fun eachPortHasItsOwnCertificate() {
+        val pins = MemPins()
+        checkPin(pins, "h", 2010, "aa11")
+        checkPin(pins, "h", 3010, "bb22")
+        assertEquals(2, pins.map.size)
+    }
+
+    @Test fun fingerprintIsSha256Hex() {
+        assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", fingerprint(ByteArray(0)))
+    }
+}

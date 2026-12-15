@@ -1,6 +1,6 @@
-# MyVantage specification
+# MyVantage and RemoteVantage specification
 
-This is the reference for what the app does and how it does it. It describes the app code as of **v1.0.10** (later releases rebuild the same code with documentation changes only) and matches it. Every number below (timeouts, intervals, limits) is the value the code uses.
+This is the reference for what the app does and how it does it. It describes both apps as built from the current code: **MyVantage** (home network) and **RemoteVantage** (home and away). Where they differ, the spec says so. Every number below (timeouts, intervals, limits) is the value the code uses.
 
 The other docs cover different ground:
 - The [README](../README.md) is the overview.
@@ -28,6 +28,7 @@ Control a Vantage InFusion system from an Android phone on the same local networ
 | Status | Live updates from the controller (keypads, schedules, other apps) |
 | Diagnostics | Console with all traffic, and raw host commands |
 | Setup | mDNS discovery; host, credentials and TLS mode settings |
+| Remote (RemoteVantage) | Connects over the internet when away, directly when at home; remembers the controller's certificate |
 
 ### 1.3 Out of scope (current version)
 - Fan speeds on HVAC gateway zones
@@ -39,7 +40,7 @@ Control a Vantage InFusion system from an Android phone on the same local networ
 - Widgets and tiles
 - Fahrenheit display
 - Background operation (the app is connected only while visible)
-- Remote access from outside the home network
+- A VPN built into the app (an external VPN works with either app)
 
 ### 1.4 Platform
 | Item | Value |
@@ -48,7 +49,7 @@ Control a Vantage InFusion system from an Android phone on the same local networ
 | minSdk / targetSdk / compileSdk | 26 / 35 / 35 |
 | Build | AGP 8.7.3, Gradle 8.11.1, JDK 17 |
 | Permissions | `INTERNET`, `ACCESS_NETWORK_STATE` only |
-| Package | `com.vantagecontrol.app`; app name **MyVantage** |
+| Packages | `com.vantagecontrol.app` (**MyVantage**) and `com.vantagecontrol.remote` (**RemoteVantage**), from one code base as product flavors `home` and `remote` |
 
 **targetSdk is kept at 35 on purpose.** Android 17 requires the `ACCESS_LOCAL_NETWORK` permission only for apps with targetSdk 37 or higher. Raising targetSdk means adding that permission and a runtime request.
 
@@ -79,6 +80,17 @@ The controller exposes two TCP services. The app uses both.
 | Plain | Always 2001/3001 |
 
 If neither port connects, the error is: *"Can't reach the controller at ⟨host⟩ on port 3010 or 3001 (⟨reason⟩)"*.
+
+TLS is remembered per address, so RemoteVantage's home and remote addresses are each pinned to TLS separately.
+
+### 2.2a Remembered certificate (trust on first use)
+Both apps:
+- On the first TLS connection to each port (2010, 3010), the SHA-256 fingerprint of the controller's certificate is saved.
+- Later connections must present the same certificate. A different one raises **CertificateChangedException**:
+  - the session stops retrying and shows *"The controller at ⟨host⟩:⟨port⟩ presented a different security certificate than before…"*;
+  - in Auto mode this never causes a fallback to plain text.
+- **Forget certificates** in Settings (shown once a certificate is remembered) clears the fingerprints and the TLS-confirmed addresses. Use it only when the controller was replaced or reset.
+- Fingerprints are stored per port, not per address: the home and remote addresses reach the same controller, so a certificate learned at home also protects remote connections.
 
 ### 2.3 ACI (config) service
 
@@ -249,6 +261,27 @@ App hidden ──► session cancelled, sockets closed, state Idle
   - If it changes (e.g. Wi-Fi to mobile data), the session reconnects at once.
 - **Cancelling a session** closes its sockets, which unblocks any blocking read.
 
+### 3.1a Home or away (RemoteVantage)
+Settings has a **home address** (optional) and a **remote address** (preset at build time; editable). Each session picks a route:
+1. If a home address is set and the phone is on **Wi-Fi or Ethernet**, the home address is tried with a 3 s timeout (in Auto mode, TLS on 3010 then plain on 3001).
+2. If that fails for any reason, including someone else's Wi-Fi or a different certificate on that network, the remote address is used.
+3. On mobile data the remote address is used directly.
+
+A network change (e.g. arriving home and joining Wi-Fi) reconnects at once, so the route is chosen again. The top bar shows *"Connected at home"* or *"Connected remotely"*, plus *"· unencrypted"* when the remote link is plain text.
+
+**Remote-link tuning** (route = away):
+
+| Setting | Home | Away |
+|---|---|---|
+| Connect / TLS handshake timeout | 10 s | 20 s |
+| TLS detection timeout per port | 5 s | 15 s |
+| Command reply timeout | 10 s | 15 s |
+| Level and thermostat read timeout | 3 s | 6 s |
+| Keepalive interval / reply timeout | 60 s / 5 s | 30 s / 10 s (keeps carrier NAT from dropping the idle link) |
+| Dead-link timeout (no data) | 120 s | 90 s |
+
+**Router setup.** The remote address must forward the controller's ports. Forward **2010 and 3010** (encrypted). If only 2001/3001 are forwarded, Auto mode connects unencrypted, and the password and all traffic cross the internet in plain text. A VPN to the home network avoids forwarding entirely.
+
 ### 3.2 Device list and cache
 - **Cache:** after a fully successful config read, the device list (vid, name, area, kind, type, relay) is cached as JSON, keyed by host.
 - **Start-up:** the cache is shown immediately. With a cache, controls are enabled as soon as host commands log in. Without one, they're enabled once the config has been read.
@@ -332,8 +365,8 @@ It has buttons to reconnect and to open Settings.
 
 | Data | Storage |
 |---|---|
-| Host, username, password, TLS mode | `EncryptedSharedPreferences` (`vantage_secure`, AES-256, Android Keystore master key) |
-| Device cache, TLS-confirmed host | Plain `SharedPreferences` (`vantage_cache`); no secrets |
+| Host, remote host, username, password, TLS mode | `EncryptedSharedPreferences` (`vantage_secure`, AES-256, Android Keystore master key) |
+| Device cache, TLS-confirmed addresses, certificate fingerprints | Plain `SharedPreferences` (`vantage_cache`); no secrets |
 | Password in UI state | Not put in saved-instance state |
 
 - **No backups:** backups and device-to-device transfer are disabled (`allowBackup=false`, data extraction rules exclude everything).
@@ -349,7 +382,7 @@ It has buttons to reconnect and to open Settings.
 ## 6. Quality
 
 ### 6.1 Automated tests (`app/src/test`, run in CI before every release)
-37 JVM tests run the real clients over real sockets against scripted fake controllers:
+41 JVM tests run the real clients over real sockets against scripted fake controllers:
 - **Config client:**
   - login, missing or required credentials;
   - paging, malformed objects, element order;
@@ -368,12 +401,14 @@ It has buttons to reconnect and to open Settings.
   - late replies to another object or another method;
   - late errors.
 - **Helpers:** host parsing, error text, enum, temperature and fan parsing, reply parsing.
+- **Certificates:** first certificate remembered, a different one refused, one per port, SHA-256 fingerprint.
 
 ### 6.2 Manual and end-to-end testing
 - **Fake controller.** [`tools/fake_vantage.py`](../tools/fake_vantage.py) simulates a controller with areas, loads, a group, a blind, a scene and a CC-STAT thermostat. It has these modes:
   - `--tls`: TLS on 2010/3010;
   - `--no-echo`: firmware without `ECHO`;
   - `--classic-thermo`: refuses `INVOKE Thermostat.*`.
+- **RemoteVantage on the emulator** (the emulator's host is 10.0.2.2) was checked for: connecting remotely on mobile data, connecting at home on Wi-Fi, falling back to the remote address when the home address doesn't answer, refusing a changed certificate (with no plain-text fallback), Forget certificates, and the unencrypted fallback when only the plain ports answer.
 - **Emulator:** the app is checked against it at the host address 10.0.2.2.
 - **Real controller (3.6.0.7):** lights, shutters and curtains are confirmed. Thermostats are not yet confirmed on real hardware.
 
@@ -384,11 +419,13 @@ It has buttons to reconnect and to open Settings.
 - **Steps:**
   1. Decode the signing key.
   2. Run the unit tests.
-  3. Run `assembleRelease`.
-  4. Publish GitHub release `v1.0.<run number>`, with `VantageControl.apk`, as **latest**.
+  3. Run `assembleRelease`, which builds both flavors.
+  4. Publish GitHub release `v1.0.<run number>`, with `VantageControl.apk` (MyVantage) and `remotevantage.apk` (RemoteVantage), as **latest**.
 - **Versioning:** `versionCode` is the run number; `versionName` is `1.0.<run number>`.
 - **Signing:** every release is signed with the same key, so updates install over each other.
   - The key comes from repo secrets `KEYSTORE_BASE64` and `KEYSTORE_PASSWORD`; the alias is `myvantage`.
   - If the secret is missing, the job **fails** rather than publish an APK that couldn't update the installed one.
 - **Re-runs** replace the APK in the existing release.
-- **Download link** (always the newest): `https://github.com/jamalxcode/myvantage/releases/latest/download/VantageControl.apk`
+- **Download links** (always the newest):
+  - `https://github.com/jamalxcode/myvantage/releases/latest/download/VantageControl.apk`
+  - `https://github.com/jamalxcode/myvantage/releases/latest/download/remotevantage.apk`
