@@ -28,7 +28,7 @@ Needs Android 8.0 (API 26) or newer.
 
 | | |
 |---|---|
-| Latest release | **v1.0.19**: both apps, after two full reviews (see [Version history](#version-history)) |
+| Latest app changes | **v1.0.19**, after two full reviews (see [Version history](#version-history)). Later releases may be documentation-only rebuilds of the same code; always install the newest. |
 | Apps | MyVantage and RemoteVantage, built together on every release |
 | Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
 | Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage (remote access still needs the router set up) |
