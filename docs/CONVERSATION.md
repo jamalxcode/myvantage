@@ -286,3 +286,18 @@ That last check found one more bug, now fixed: backgrounding had hidden the Retr
 **Not changed:**
 - Fahrenheit-configured controllers using the classic thermostat commands. This is unconfirmed; the app assumes Celsius, as aiovantage does for `INVOKE`.
 - The README screenshot still shows the old title.
+
+## 16. "Update the README and conversation log"
+
+The README was refreshed for v1.0.19:
+- **Status table:** it now names the latest release, and notes that remote access still needs the router set up.
+- **New Version history table:** the milestones from v1.0.7 to v1.0.19.
+- **Features:**
+  - added that a wrong password isn't retried;
+  - added that thermostat values roll back if a change is refused;
+  - added Forget certificates with its confirmation;
+  - added screen-reader labels;
+  - the Auto encryption line now says it never falls back once TLS is known.
+- **Setup:** a tip to set RemoteVantage up at home, so the first trusted certificate is your controller's.
+- **Known limitations:** the unconfirmed Fahrenheit case.
+- **Screenshot:** the Climate tab screenshot was retaken from the current build, so it shows the MyVantage title.

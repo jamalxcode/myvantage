@@ -28,9 +28,10 @@ Needs Android 8.0 (API 26) or newer.
 
 | | |
 |---|---|
+| Latest release | **v1.0.19**: both apps, after two full reviews (see [Version history](#version-history)) |
 | Apps | MyVantage and RemoteVantage, built together on every release |
 | Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
-| Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage |
+| Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage (remote access still needs the router set up) |
 | RemoteVantage needs | Router forwarding ports 2010 and 3010 to the controller (see [Setup](#setup)) |
 | Automated tests | 46, run by CI before every release |
 
@@ -46,12 +47,13 @@ Needs Android 8.0 (API 26) or newer.
 - Everything is grouped by **area**, with search.
 - **Console** tab: shows all controller traffic and lets you send raw host commands (e.g. `GETLOAD 123`) for troubleshooting.
 - **Find controllers** on the network automatically (mDNS, the same `_secure_aci._tcp` / `_aci._tcp` services Home Assistant uses).
-- **Encryption: Auto / TLS / Plain.** Auto tries TLS first and falls back to the plain ports, like aiovantage.
+- **Encryption: Auto / TLS / Plain.** Auto tries TLS first and falls back to the plain ports, like aiovantage, but never once the controller is known to speak TLS.
 - **Works offline:** the last device list is saved, so the app opens instantly and still shows your rooms when the controller can't be reached.
-- **Clear errors:** controller error codes (e.g. "object is offline", "login required") are shown as messages. If a command fails, the switch or slider goes back to where it was.
+- **Clear errors:** controller error codes (e.g. "object is offline", "login required") are shown as messages. If a command fails, the switch, slider or thermostat value goes back to where it was.
+- **A wrong password isn't retried.** The error stays on screen, also after reopening the app, until you tap Retry or change Settings.
 - Credentials are stored with `EncryptedSharedPreferences` (backed by the Android Keystore) and are left out of cloud backup and device-to-device transfer.
-
-- **Remembers the controller's certificate:** the first encrypted connection saves it, and a different one is refused, so nobody can impersonate the controller.
+- **Remembers the controller's certificate:** the first encrypted connection saves it, and a different one is refused, so nobody can impersonate the controller. **Forget certificates** in Settings (with a confirmation) is for a replaced controller.
+- **Screen-reader friendly:** every switch, slider and button is named after its device.
 
 ### RemoteVantage
 
@@ -73,6 +75,7 @@ Needs Android 8.0 (API 26) or newer.
 - **Avoid** forwarding 2001/3001: everything, including the password, then crosses the internet unencrypted.
 - **Alternative:** a VPN to your home network (e.g. WireGuard or Tailscale). Then nothing is forwarded; use MyVantage, or RemoteVantage with the controller's home address.
 - In RemoteVantage, enter the remote address (required) and the controller's home address (optional, for direct connection at home).
+- **Set RemoteVantage up at home, on your own Wi-Fi.** The first certificate it sees is trusted, so let that be your controller's.
 - Use the app at home first: the controller's certificate is then remembered on your own network.
 
 ## Design
@@ -196,11 +199,27 @@ CI runs them before every release:
 
 - **Confirmed on a real controller** (InFusion, firmware 3.6.0.7): lights, shutters and curtains.
 - **Thermostats** were added afterwards and so far are tested only against the simulated controller. If something doesn't respond, check the Console tab for `R:ERROR` replies.
-- Temperatures are shown in °C (Vantage works in Celsius internally).
+- Temperatures are shown in °C (Vantage works in Celsius internally). Unconfirmed: a controller set to Fahrenheit might report °F through the older fallback thermostat commands.
 - **Systems with more than one controller:** objects are listed from every controller, as aiovantage does: each is asked with a `<?Master n?>` request prefix, using the peer list from `GetSysInfo`. Not yet tested on such a system. Live status for objects on the other controllers depends on the controller the app connects to passing it on.
 - Blind position reporting may vary by blind type (e.g. some Somfy children).
 - `targetSdk` is 35. Raising it to 37+ turns on Android 17's local network protection, and the app would then have to request `ACCESS_LOCAL_NETWORK`.
 - Not yet supported: fan speeds on HVAC gateway zones, RGB / color-temperature loads, sensors, keypad buttons, GMem variables. aiovantage covers all of these and is the reference for adding them.
+
+## Version history
+
+Every push builds a release, so the numbers skip; these are the milestones. Details are in the [conversation log](docs/CONVERSATION.md).
+
+| Version | What changed |
+|---|---|
+| v1.0.19 | Full review by two reviewers: network switches reconnect at once, wrong passwords aren't retried, controller boot errors are retried, thermostat polls and rollback fixed, password kept on rotation, screen-reader labels, release tag fix |
+| v1.0.18 | RemoteVantage review fixes: no unencrypted fallback once TLS is known, certificate errors on both ports, network change while connecting |
+| v1.0.15 | Remote address typed in Settings, not built in; v1.0.14 deleted and history rewritten to remove it |
+| v1.0.14 | **RemoteVantage** added: home/away switching, remembered certificate, mobile-data tuning |
+| v1.0.12 | Specification ([SPEC.md](docs/SPEC.md)) |
+| v1.0.10 | Multi-controller systems, late-error handling, faster start, app icon, renamed MyVantage |
+| v1.0.9 | Thermostat review: classic-command fallback, values kept across reconnects |
+| v1.0.8 | **Climate tab**: CC-STAT thermostats and HVAC zones |
+| v1.0.7 and earlier | Lights, blinds, scenes, console, discovery, TLS, robustness and reviews |
 
 ## Project docs
 
