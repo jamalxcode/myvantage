@@ -301,3 +301,16 @@ The README was refreshed for v1.0.19:
 - **Setup:** a tip to set RemoteVantage up at home, so the first trusted certificate is your controller's.
 - **Known limitations:** the unconfirmed Fahrenheit case.
 - **Screenshot:** the Climate tab screenshot was retaken from the current build, so it shows the MyVantage title.
+
+## 17. "It timed out before the controller was found" (RemoteVantage)
+
+The owner entered the home's internet address in RemoteVantage and got *"Can't reach the controller … on port 3010 or 3001 (SocketTimeoutException)"*.
+
+**Cause:** a check from the internet showed that the router forwards only the controller's unencrypted config port. Neither command port (3010 encrypted, 3001 plain) is forwarded, and control needs one of them. No app change can open a router port, so the real fix is on the router: forward port **3010** (and 2010) to the controller.
+
+**App changes:**
+- **When the command ports don't answer,** the app now checks whether a config port does.
+  - If one does, it says so: the address is right, and the router needs to forward port 3010 too.
+  - If none does, it says to check the address and the router.
+- **The reason** reads "timed out" instead of a Java exception name.
+- **Three new tests** (49 in all): the shortened timeout text, the "only the config port answers" message, and the "nothing answers" message.

@@ -71,6 +71,7 @@
 37. **Split a review by area and give each reviewer the whole picture.** Two parallel reviewers (connection logic; UI, storage, build and docs) found 20+ real issues the earlier, diff-only reviews missed: a password lost on rotation, a release tag that could point at the wrong commit, a login error code treated as a wrong password.
 38. **Prove a regression test catches its bug.** Temporarily undoing three fixes made exactly three new tests fail, which shows they test the right thing.
 39. **"Stop retrying" must survive the app lifecycle.** Going to the background reset the error to "Paused", hiding the Retry button, and reopening the app quietly retried a bad password. A blocked flag, cleared only by the user, fixes both.
+40. **An error should say what to do, not which exception fired.** "SocketTimeoutException" told the owner nothing. Checking whether the config port answers turns it into "the address is right; forward port 3010 on your router".
 
 ## Next time / ideas
 

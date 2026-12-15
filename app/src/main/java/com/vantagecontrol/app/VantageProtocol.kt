@@ -159,9 +159,10 @@ internal fun friendlyError(e: Throwable, host: String, port: Int): Throwable = w
 }
 
 /** Short reason from a socket error; Android's messages embed long errno text. */
-private fun socketReason(e: Throwable): String {
+internal fun socketReason(e: Throwable): String {
     val m = e.message.orEmpty()
     return when {
+        e is SocketTimeoutException -> "timed out"
         "ECONNREFUSED" in m || "refused" in m.lowercase() -> "connection refused"
         "EHOSTUNREACH" in m -> "host unreachable"
         "ENETUNREACH" in m -> "network unreachable"
@@ -625,18 +626,44 @@ class CommandClient(
  * try the TLS host-command port first, then fall back to the plain one.
  * Returns true for TLS, false for plain; throws if neither is reachable.
  */
-fun detectTls(host: String, timeoutMs: Int = 5_000, pins: CertPins? = null): Boolean {
+fun detectTls(
+    host: String,
+    timeoutMs: Int = 5_000,
+    pins: CertPins? = null,
+    tlsPort: Int = 3010,
+    plainPort: Int = 3001,
+    configPorts: List<Int> = listOf(2010, 2001),
+): Boolean {
     val tlsError = try {
-        openSocket(host, 3010, tls = true, timeoutMs = timeoutMs, pins = pins).close()
+        openSocket(host, tlsPort, tls = true, timeoutMs = timeoutMs, pins = pins).close()
         return true
     } catch (e: CertificateChangedException) {
         throw e // never fall back to plain text because a certificate looks wrong
     } catch (e: Throwable) { e }
     val plainError = try {
-        openSocket(host, 3001, tls = false, timeoutMs = timeoutMs).close()
+        openSocket(host, plainPort, tls = false, timeoutMs = timeoutMs).close()
         return false
     } catch (e: Throwable) { e }
     // Neither port worked. Port 3010 refusing but 3001 failing differently is still "unreachable".
     val reason = (plainError.cause ?: plainError).let { socketReason(it) }
-    throw VantageException("Can't reach the controller at $host on port 3010 or 3001 ($reason)", tlsError)
+    throw VantageException(unreachableMessage(host, tlsPort, plainPort, reason, configPorts.filter { portAnswers(host, it) }), tlsError)
 }
+
+/** True if something accepts a TCP connection on [port] within 3 s (no data is sent). */
+internal fun portAnswers(host: String, port: Int): Boolean = runCatching {
+    Socket().use { it.connect(InetSocketAddress(host, port), 3_000) }
+}.isSuccess
+
+/**
+ * Why the command ports can't be reached, and what to do. When a config port answers, the address
+ * is right and only the command port isn't reachable: typically a router forwarding some ports only.
+ */
+internal fun unreachableMessage(host: String, tlsPort: Int, plainPort: Int, reason: String, openConfigPorts: List<Int>): String =
+    if (openConfigPorts.isNotEmpty()) {
+        "The controller answers at $host on port ${openConfigPorts.joinToString(" and ")}, but not on its command port " +
+            "$tlsPort or $plainPort ($reason). If this is your home's internet address, set your router to also forward " +
+            "port $tlsPort (encrypted, recommended) to the controller."
+    } else {
+        "Can't reach the controller at $host on port $tlsPort or $plainPort ($reason). Check the address. From outside " +
+            "the home, your router must forward ports 2010 and 3010 to the controller."
+    }

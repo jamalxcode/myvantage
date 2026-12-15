@@ -79,7 +79,11 @@ The controller exposes two TCP services. The app uses both.
 | TLS | Always 2010/3010 |
 | Plain | Always 2001/3001 |
 
-If neither port connects, the error is: *"Can't reach the controller at ⟨host⟩ on port 3010 or 3001 (⟨reason⟩)"*.
+If neither port connects, the app checks (3 s each, no data sent) whether the config ports 2010/2001 accept a connection, and says what to do:
+- **A config port answers:** *"The controller answers at ⟨host⟩ on port ⟨2010/2001⟩, but not on its command port 3010 or 3001 (⟨reason⟩). If this is your home's internet address, set your router to also forward port 3010…"*. This is the typical case of a router forwarding only some ports.
+- **Nothing answers:** *"Can't reach the controller at ⟨host⟩ on port 3010 or 3001 (⟨reason⟩). Check the address. From outside the home, your router must forward ports 2010 and 3010…"*.
+
+The reason is short ("timed out", "connection refused"), never a Java exception name.
 
 TLS is remembered per address. In addition, once **any** controller certificate is remembered (§2.2a), Auto mode treats every address as TLS-only: the controller is known to speak TLS, so a plain answer (someone else's Wi-Fi at the home address, or a blocked TLS port on the way) never receives the password.
 
@@ -385,7 +389,7 @@ It has buttons to reconnect and to open Settings.
 ## 6. Quality
 
 ### 6.1 Automated tests (`app/src/test`, run in CI before every release)
-46 JVM tests run the real clients over real sockets against scripted fake controllers:
+49 JVM tests run the real clients over real sockets against scripted fake controllers:
 - **Config client:**
   - login, missing or required credentials;
   - paging, malformed objects, element order;

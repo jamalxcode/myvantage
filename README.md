@@ -33,7 +33,7 @@ Needs Android 8.0 (API 26) or newer.
 | Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
 | Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage (remote access still needs the router set up) |
 | RemoteVantage needs | Router forwarding ports 2010 and 3010 to the controller (see [Setup](#setup)) |
-| Automated tests | 46, run by CI before every release |
+| Automated tests | 49, run by CI before every release |
 
 <img src="docs/climate-tab.png" alt="Climate tab" width="280" align="right">
 
@@ -73,6 +73,7 @@ Needs Android 8.0 (API 26) or newer.
 **Remote access (RemoteVantage).** Your router must pass the controller's ports through to it from the internet:
 - **Recommended:** forward **2010 and 3010** (encrypted) to the controller. Turn on authentication in Design Center and use a strong password.
 - **Avoid** forwarding 2001/3001: everything, including the password, then crosses the internet unencrypted.
+- If RemoteVantage says *"answers … but not on its command port 3010 or 3001"*, the address is right but the router forwards only some ports: add a forward for **3010** (and 2010).
 - **Alternative:** a VPN to your home network (e.g. WireGuard or Tailscale). Then nothing is forwarded; use MyVantage, or RemoteVantage with the controller's home address.
 - In RemoteVantage, enter the remote address (required) and the controller's home address (optional, for direct connection at home).
 - **Set RemoteVantage up at home, on your own Wi-Fi.** The first certificate it sees is trusted, so let that be your controller's.
@@ -169,6 +170,7 @@ app/src/remote/res/      RemoteVantage's icon colour
 | Controller's certificate changes (possible interception) | Refuses to connect and explains why; never falls back to unencrypted. **Forget certificates** in Settings accepts a replaced controller. |
 | RemoteVantage on someone else's Wi-Fi | The home address doesn't answer (or has the wrong certificate), so it uses the remote address. Once the controller's certificate is known, an unencrypted answer never gets the password. |
 | Encrypted port blocked on the way (remote) | Once TLS is known, the app keeps retrying TLS instead of dropping to unencrypted. |
+| Router forwards some ports but not the command port | The error says the address is right and which port to forward (3010), instead of a bare timeout. |
 | Network changes while connecting | The session starts over, so home/away is chosen for the new network. |
 | Wrong password | Stops and shows the error, also after reopening the app; only Retry, Save or Forget tries again, so a bad password isn't sent over and over. |
 | Controller still starting up (login refused with another error) | Retried with backoff, not reported as a wrong password. |
@@ -179,7 +181,7 @@ app/src/remote/res/      RemoteVantage's icon colour
 
 ### Tests
 
-`app/src/test` has 46 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
+`app/src/test` has 49 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
 - login success, failure and "required" (including a controller that hangs up)
 - paging through objects, malformed objects, and systems with several controllers
 - dropped connections, silent controllers and timeouts

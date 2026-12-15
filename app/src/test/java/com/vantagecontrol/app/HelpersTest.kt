@@ -3,6 +3,7 @@ package com.vantagecontrol.app
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HelpersTest {
@@ -32,6 +33,31 @@ class FriendlyErrorTest {
     @Test fun androidStyleRefusalIsShortened() {
         val raw = java.net.ConnectException("failed to connect to /10.0.2.2 (port 3010) from /10.0.2.16 (port 40900) after 5000ms: isConnected failed: ECONNREFUSED (Connection refused)")
         assertEquals("Can't connect to 10.0.2.2:3010 (connection refused)", friendlyError(raw, "10.0.2.2", 3010).message)
+    }
+
+    @Test fun androidStyleTimeoutIsShortened() {
+        val raw = java.net.SocketTimeoutException("failed to connect to /203.0.113.5 (port 3001) from /10.0.2.16 (port 40900) after 15000ms")
+        assertEquals("Timed out talking to h:3001", friendlyError(raw, "h", 3001).message)
+        assertEquals("timed out", socketReason(raw))
+    }
+
+    @Test fun onlyConfigPortOpenSaysWhichPortToForward() {
+        // A server on the "config" port only, like a router forwarding 2001 but not 3001/3010.
+        java.net.ServerSocket(0).use { cfg ->
+            val closed = java.net.ServerSocket(0).let { val p = it.localPort; it.close(); p }
+            val msg = try {
+                detectTls("127.0.0.1", 2_000, tlsPort = closed, plainPort = closed, configPorts = listOf(cfg.localPort)); null
+            } catch (e: VantageException) { e.message }
+            assertTrue(msg!!, msg.contains("answers at 127.0.0.1 on port ${cfg.localPort}") && msg.contains("forward"))
+        }
+    }
+
+    @Test fun nothingOpenSaysCheckAddress() {
+        val closed = java.net.ServerSocket(0).let { val p = it.localPort; it.close(); p }
+        val msg = try {
+            detectTls("127.0.0.1", 2_000, tlsPort = closed, plainPort = closed, configPorts = listOf(closed)); null
+        } catch (e: VantageException) { e.message }
+        assertTrue(msg!!, msg.startsWith("Can't reach the controller") && msg.contains("connection refused"))
     }
 
     @Test fun unknownLongMessageFallsBackToType() {
