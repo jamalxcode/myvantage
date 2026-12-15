@@ -695,7 +695,8 @@ internal fun unreachableMessage(host: String, tlsPort: Int, plainPort: Int, reas
     if (openConfigPorts.isNotEmpty()) {
         "The controller answers at $host on port ${openConfigPorts.joinToString(" and ")}, but not on its command port " +
             "$tlsPort or $plainPort ($reason). If this is your home's internet address, set your router to also forward " +
-            "port $tlsPort (encrypted, recommended) to the controller."
+            "port $tlsPort (encrypted, recommended) to the controller. Can't change the router? Use a VPN app such as " +
+            "Tailscale on a device that stays at home, and enter the controller's home address instead (see the README)."
     } else {
         "Can't reach the controller at $host on port $tlsPort or $plainPort ($reason). Check the address. From outside " +
             "the home, your router must forward ports 2010 and 3010 to the controller."

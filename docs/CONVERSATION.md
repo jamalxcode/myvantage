@@ -346,3 +346,25 @@ The home screen labels stay *MyVantage* and *RemoteVantage*, which are short eno
 There are 50 automated tests: one is new and one was updated.
 
 **Still to do on the owner's router:** forward 3010 and 2010 to the controller, and remove the 2001 forward.
+
+## 20. "I can't do anything with the router, see what you can do"
+
+v1.0.24 showed the owner: *"The controller answers … on port 2001, but not on its command port 3010 or 3001."* The owner can't change the router.
+
+**Can the app work through port 2001 alone?** Read-only requests were sent to the real controller, with no login and nothing switched:
+- Port 2001 lists all the controller's interfaces (Load, Blind, Task, Thermostat, …).
+- But every device call on it returns an empty `<return/>`, exactly the same reply as a made-up interface (`<INothing><Foo>`).
+- Only the configuration services work there, for example `IConfiguration.GetObject`.
+
+So port 2001 can read the device list but can't switch anything. No app change can get around this.
+
+**What works without the router: Tailscale.**
+- An always-on device at home (an old Android phone, an Android TV, an Apple TV or a computer) runs Tailscale as a *subnet router*, and the owner's phone runs Tailscale too.
+- RemoteVantage's remote address is then the controller's home IP.
+- No ports are forwarded, and the connection is encrypted.
+
+**Changes:**
+- The README has a step-by-step guide.
+- The "only 2001 answers" error now also says: *"Can't change the router? Use a VPN app such as Tailscale…"*.
+
+**Security note to the owner:** port 2001 answered configuration requests from the internet without a login, so the house's device list is readable by anyone who finds it. It can't be used to control anything. Removing that forward, or turning on authentication in Design Center, closes this.

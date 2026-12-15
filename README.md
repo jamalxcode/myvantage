@@ -75,10 +75,25 @@ Needs Android 8.0 (API 26) or newer.
 - **Recommended:** forward **2010 and 3010** (encrypted) to the controller. Turn on authentication in Design Center and use a strong password.
 - **Avoid** forwarding 2001/3001: everything, including the password, then crosses the internet unencrypted.
 - If RemoteVantage says *"answers … but not on its command port 3010 or 3001"*, the address is right but the router forwards only some ports: add a forward for **3010** (and 2010).
-- **Alternative:** a VPN to your home network (e.g. WireGuard or Tailscale). Then nothing is forwarded; use MyVantage, or RemoteVantage with the controller's home address.
+- **Alternative:** a VPN to your home network (e.g. WireGuard or Tailscale). Then nothing is forwarded; use MyVantage, or RemoteVantage with the controller's home address. See [No access to the router](#no-access-to-the-router-tailscale).
+
 - In RemoteVantage, enter the remote address (required) and the controller's home address (optional, for direct connection at home).
 - **Set RemoteVantage up at home, on your own Wi-Fi.** The first certificate it sees is trusted, so let that be your controller's.
 - Use the app at home first: the controller's certificate is then remembered on your own network.
+
+### No access to the router (Tailscale)
+
+The controller's **config port (2001/2010) can only read the device list; it can't switch anything** (checked on firmware 3.6.0.7: device calls on it return nothing). Control needs port 3010 or 3001. If you can't forward those, use Tailscale: it needs **no router changes**, because each device makes its own outgoing connection. It's free for personal use.
+
+1. **A device that stays at home**, on the home Wi-Fi and plugged in: an old Android phone or tablet, an Android TV, an Apple TV, or any always-on computer.
+2. Install **Tailscale** on it and sign in. Turn on **Subnet routing** (Android: avatar → Settings → Subnet routing → Add route; Apple TV: Subnet Router) and add your home network, e.g. `192.168.1.0/24`.
+3. In the Tailscale admin console (login.tailscale.com → Machines), approve the route on that device.
+4. Install **Tailscale** on your own phone and sign in with the same account. Leave it connected.
+5. In **RemoteVantage → Settings**, set the **remote address** to the controller's **home IP** (e.g. `192.168.1.50`; at home, *Find controllers* shows it). Leave Encryption on Auto.
+
+The connection is then encrypted by Tailscale end to end, and nothing on the router changes. The [Tailscale subnet router guide](https://tailscale.com/kb/1019/subnets) has screenshots for each device.
+
+**If port 2001 is forwarded to the controller and project authentication is off,** anyone on the internet can read the house's device list (not control it). Ask whoever manages the router to remove that forward when it's no longer needed, or turn on authentication in Design Center.
 
 ## Design
 
