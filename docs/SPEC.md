@@ -81,7 +81,7 @@ The controller exposes two TCP services. The app uses both.
 
 If neither port connects, the error is: *"Can't reach the controller at ⟨host⟩ on port 3010 or 3001 (⟨reason⟩)"*.
 
-TLS is remembered per address, so RemoteVantage's home and remote addresses are each pinned to TLS separately.
+TLS is remembered per address. In addition, once **any** controller certificate is remembered (§2.2a), Auto mode treats every address as TLS-only: the controller is known to speak TLS, so a plain answer (someone else's Wi-Fi at the home address, or a blocked TLS port on the way) never receives the password.
 
 ### 2.2a Remembered certificate (trust on first use)
 Both apps:
@@ -90,6 +90,7 @@ Both apps:
   - the session stops retrying and shows *"The controller at ⟨host⟩:⟨port⟩ presented a different security certificate than before…"*;
   - in Auto mode this never causes a fallback to plain text.
 - **Forget certificates** in Settings (shown once a certificate is remembered) clears the fingerprints and the TLS-confirmed addresses. Use it only when the controller was replaced or reset.
+- A mismatch on either port stops the session, including the config port during a background refresh.
 - Fingerprints are stored per port, not per address: the home and remote addresses reach the same controller, so a certificate learned at home also protects remote connections.
 
 ### 2.3 ACI (config) service
@@ -262,12 +263,12 @@ App hidden ──► session cancelled, sockets closed, state Idle
 - **Cancelling a session** closes its sockets, which unblocks any blocking read.
 
 ### 3.1a Home or away (RemoteVantage)
-Settings has a **home address** (optional) and a **remote address**, typed in once and stored encrypted with the other settings. No address is built into the app. Each session picks a route:
+Settings has a **home address** (optional) and a **remote address** (required), typed in once and stored encrypted with the other settings. No address is built into the app. Set the app up at home: the first certificate seen is trusted, so the first connection should be on your own network. Each session picks a route:
 1. If a home address is set and the phone is on **Wi-Fi or Ethernet**, the home address is tried with a 3 s timeout (in Auto mode, TLS on 3010 then plain on 3001).
 2. If that fails for any reason, including someone else's Wi-Fi or a different certificate on that network, the remote address is used.
 3. On mobile data the remote address is used directly.
 
-A network change (e.g. arriving home and joining Wi-Fi) reconnects at once, so the route is chosen again. The top bar shows *"Connected at home"* or *"Connected remotely"*, plus *"· unencrypted"* when the remote link is plain text.
+A network change (e.g. arriving home and joining Wi-Fi) reconnects at once, so the route is chosen again. This includes a change while the route is still being chosen or the connection is opening: the session notices and starts over. The top bar shows *"Connected at home"* or *"Connected remotely"*, plus *"· unencrypted"* when the remote link is plain text.
 
 **Remote-link tuning** (route = away):
 

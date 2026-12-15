@@ -59,6 +59,7 @@ Needs Android 8.0 (API 26) or newer.
 - **Encrypted when possible.** Auto tries the encrypted ports first and falls back to unencrypted only if they don't answer; the top bar then says *unencrypted*.
 - **Tuned for mobile data:** longer timeouts, and keepalives every 30 s so the carrier doesn't drop the connection.
 - You type the remote address in Settings once; it is stored encrypted on the phone and is not built into the app or kept in this repo.
+- No logout needed: leaving the app closes the connection, and the controller keeps no session. A screen lock protects the stored password; if the phone is lost, change the controller password.
 
 ## Setup
 
@@ -71,7 +72,7 @@ Needs Android 8.0 (API 26) or newer.
 - **Recommended:** forward **2010 and 3010** (encrypted) to the controller. Turn on authentication in Design Center and use a strong password.
 - **Avoid** forwarding 2001/3001: everything, including the password, then crosses the internet unencrypted.
 - **Alternative:** a VPN to your home network (e.g. WireGuard or Tailscale). Then nothing is forwarded; use MyVantage, or RemoteVantage with the controller's home address.
-- In RemoteVantage, enter the controller's home address (optional, for direct connection at home) and check the remote address.
+- In RemoteVantage, enter the remote address (required) and the controller's home address (optional, for direct connection at home).
 - Use the app at home first: the controller's certificate is then remembered on your own network.
 
 ## Design
@@ -163,7 +164,9 @@ app/src/remote/res/      RemoteVantage's icon colour
 | Phone switches network (e.g. Wi-Fi to mobile data) | Reconnects at once on the new network. |
 | Controller refuses a thermostat `INVOKE` | Falls back to the classic thermostat commands and keeps using them for that thermostat. |
 | Controller's certificate changes (possible interception) | Refuses to connect and explains why; never falls back to unencrypted. **Forget certificates** in Settings accepts a replaced controller. |
-| RemoteVantage on someone else's Wi-Fi | The home address doesn't answer (or has the wrong certificate), so it uses the remote address. |
+| RemoteVantage on someone else's Wi-Fi | The home address doesn't answer (or has the wrong certificate), so it uses the remote address. Once the controller's certificate is known, an unencrypted answer never gets the password. |
+| Encrypted port blocked on the way (remote) | Once TLS is known, the app keeps retrying TLS instead of dropping to unencrypted. |
+| Network changes while connecting | The session starts over, so home/away is chosen for the new network. |
 | App goes to the background | Disconnects (no battery drain or stale sockets), and reconnects when you return. |
 | Encrypted storage can't be read (Keystore reset) | Resets it instead of crashing, so you re-enter the settings. |
 | A newline in a console command | Removed, so one typed command can't send several. |

@@ -186,18 +186,20 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
     /** The default network the phone is on, as last reported. */
     @Volatile private var network: Network? = null
+    /** Bumped on every default-network change, so a session that was still choosing its route notices. */
+    @Volatile private var networkGen = 0
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(n: Network) {
             val previous = network
             network = n
             // The default network changed (e.g. Wi-Fi to mobile data, often without an onLost first):
             // the socket is on the old network, so reconnect now rather than at the read timeout.
-            if (previous != null && previous != n) cmd?.close()
+            if (previous != null && previous != n) { networkGen++; cmd?.close() }
             kick.trySend(Unit)
         }
         override fun onLost(n: Network) {
             // Only the network we're on matters; drop the socket now instead of waiting for the read timeout.
-            if (n == network) { network = null; cmd?.close() }
+            if (n == network) { network = null; networkGen++; cmd?.close() }
         }
     }
 
@@ -230,6 +232,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         if (storeOrNull == null) return
         val clean = s.copy(host = normalizeHost(s.host), username = s.username.trim(), remoteHost = normalizeHost(s.remoteHost))
         if (clean.host.isEmpty() && clean.remoteHost.isEmpty()) { notify("Enter the controller's IP address"); return }
+        if (BuildConfig.REMOTE && clean.remoteHost.isEmpty()) { notify("Enter the remote address"); return }
         val old = _settings.value
         store.save(clean)
         _settings.value = clean
@@ -261,7 +264,9 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 TlsMode.ON -> { if (probe) openSocket(host, 3010, true, timeoutMs, pins).close(); true }
                 TlsMode.OFF -> { if (probe) openSocket(host, 3001, false, timeoutMs).close(); false }
                 // TLS worked before: a failure now is an outage, not a reason to send the password in the clear.
-                TlsMode.AUTO -> if (store.tlsConfirmed(host)) {
+                // Also when any certificate is remembered: the controller speaks TLS, so a plain answer at this
+                // address (someone else's Wi-Fi, or a blocked TLS port on the way) must not get the password.
+                TlsMode.AUTO -> if (store.tlsConfirmed(host) || store.pins.get("3010") != null) {
                     if (probe) openSocket(host, 3010, true, timeoutMs, pins).close()
                     true
                 } else {
@@ -318,6 +323,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: CertificateChangedException) {
+                _hasPins.value = true
                 _state.value = ConnState.Error(e.message ?: "Certificate changed", retrying = false)
                 appendLog("! ${e.message}")
                 return
@@ -340,7 +346,10 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun runSession(saved: SavedSettings, onConnected: () -> Unit) = coroutineScope {
         _state.value = ConnState.Connecting("Finding controller…")
         _route.value = null
+        val gen = networkGen
+        fun checkNetwork() { if (networkGen != gen) throw VantageException("Network changed; reconnecting") }
         val route = pickRoute(saved)
+        checkNetwork()
         val useTls = route.tls
         // Over the internet (mobile data): longer connect and reply timeouts, and keepalives often
         // enough that carrier NAT doesn't drop the idle connection.
@@ -368,6 +377,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             launch { c.events.collect { handleEvent(it) } }
             c.connect()
             cmd = c
+            _hasPins.value = store.hasPins()
+            checkNetwork() // the network changed while connecting: start again so the route is chosen anew
             // THERMOP/THERMFAN/TEMP: thermostat mode, fan and temperatures (aiovantage category statuses).
             for (cat in listOf("LOAD", "BLIND", "THERMOP", "THERMFAN", "TEMP")) {
                 val r = c.send("STATUS $cat")
@@ -404,6 +415,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                         refreshConfig()
                     } catch (e: CancellationException) {
                         throw e
+                    } catch (e: CertificateChangedException) {
+                        throw e // ends the session: a different certificate is never just a refresh failure
                     } catch (e: Throwable) {
                         // Controls keep working with the saved list; the next connection tries again.
                         Log.w(TAG, "Configuration refresh failed", e)
@@ -456,6 +469,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             cfg.fetchObjects(types)
         } catch (e: LoginException) {
             throw e
+        } catch (e: CertificateChangedException) {
+            throw e
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -495,6 +510,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 if (parent in thermostatVids && pos in setOf(1, 3, 4)) o.vid to (parent to pos) else null
             }.toMap()
         } catch (e: LoginException) {
+            throw e
+        } catch (e: CertificateChangedException) {
             throw e
         } catch (e: CancellationException) {
             throw e

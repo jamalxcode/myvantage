@@ -204,3 +204,28 @@ The owner asked for all three to be removed:
 So the real protection stays on the router: forward only the encrypted ports, and use a strong controller password.
 
 **Lesson (also in LESSONS-LEARNED #34):** nothing that identifies a home goes into a public build.
+
+## 14. "Test recent remotevantage.apk for any issues and bugs"
+
+Two checks ran side by side:
+- **An independent code review** of the RemoteVantage changes, by a reviewer who hadn't seen the author's reasoning.
+- **Emulator tests of the published APK** against the simulated controller:
+  - first launch (Settings opens with an empty remote address, and Save does nothing until an address is entered);
+  - connecting remotely;
+  - every control (lights, group, blind, scene, thermostat mode and set point);
+  - restart with saved settings;
+  - background and foreground;
+  - switching from mobile data to Wi-Fi.
+
+  All passed.
+
+The review found real issues, which were fixed:
+1. **Plain-text fallback when TLS was already known** (high/medium). On someone else's Wi-Fi, the home address could answer in plain text. Over the internet, a blocked encrypted port could do the same. Either way, the password would have been sent unencrypted. Now any remembered certificate means TLS-only. Retested: with only unencrypted ports open, no password was sent, and the app reconnected once TLS came back.
+2. **A certificate mismatch on the config port** was reported as "couldn't refresh". It now stops the session like the command port does.
+3. **A network change during connecting** could leave the app on the wrong route. The session now notices and starts over.
+4. **The "Forget certificates" button** could stay hidden after a certificate was first remembered. Fixed.
+5. **RemoteVantage could be saved without a remote address.** It's now required.
+
+One limit remains, inherent to trust on first use: the very first connection is trusted. So set the app up at home.
+
+**"Is there such a thing as a logout?"** It isn't needed. The app closes its connection whenever it leaves the screen, and the controller keeps no session. The stored password is protected by the phone's screen lock. If the phone is lost, change the controller password.

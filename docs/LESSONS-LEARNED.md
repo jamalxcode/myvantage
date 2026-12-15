@@ -66,6 +66,8 @@
 32. **Trust on first use needs an escape hatch.** Remembering the controller's certificate stops impersonation, but a replaced controller would lock the app out forever without a "Forget certificates" button.
 33. **Remote access is a router problem first.** Forwarding only some ports gives an app that can list devices but not control them, while still exposing the system. Forward the encrypted pair (2010 and 3010) or use a VPN.
 34. **Nothing personal in a public build.** A preset home address ends up in the public repo and in every downloadable APK. Settings that identify a home (addresses, names, credentials) belong in the app's encrypted settings, entered once.
+35. **A "fall back to plain" rule needs to know what it already knows.** Remembering TLS per address let a new address (remote, or a stranger's Wi-Fi) fall back to plain text even though the controller's certificate proved it speaks TLS. Any remembered certificate now means TLS-only.
+36. **Network changes can happen mid-connect.** Closing the live socket isn't enough when there isn't one yet; a generation counter lets the session notice and start over.
 
 ## Next time / ideas
 

@@ -466,7 +466,8 @@ private fun SettingsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val remote = if (BuildConfig.REMOTE) remoteHost else ""
                 Button(
-                    enabled = normalizeHost(host).isNotEmpty() || normalizeHost(remote).isNotEmpty(),
+                    // RemoteVantage needs the remote address; the home address is optional.
+                    enabled = if (BuildConfig.REMOTE) normalizeHost(remote).isNotEmpty() else normalizeHost(host).isNotEmpty(),
                     onClick = { onSave(SavedSettings(host, user, pass, tls, remote)) },
                 ) {
                     Text("Save & connect")
