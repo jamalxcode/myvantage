@@ -95,7 +95,7 @@ fun App(vm: VantageViewModel = viewModel()) {
             TopAppBar(
                 title = {
                     Column {
-                        Text(stringResource(R.string.app_name))
+                        Text(stringResource(R.string.app_title))
                         Text(
                             when (val s = state) {
                                 ConnState.Idle -> "Paused"
@@ -412,6 +412,8 @@ private fun SettingsScreen(
             Modifier.padding(pad).consumeWindowInsets(pad).fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Text(stringResource(R.string.app_title), style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary)
             Text("Controller", style = MaterialTheme.typography.headlineSmall)
             Text(
                 if (BuildConfig.REMOTE) "At home (on Wi-Fi) the app connects to the home address directly. " +

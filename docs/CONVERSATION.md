@@ -314,3 +314,11 @@ The owner entered the home's internet address in RemoteVantage and got *"Can't r
   - If none does, it says to check the address and the router.
 - **The reason** reads "timed out" instead of a Java exception name.
 - **Three new tests** (49 in all): the shortened timeout text, the "only the config port answers" message, and the "nothing answers" message.
+
+## 18. "Title MyVantage and Remote MyVantage on the interface"
+
+So the owner can always tell which app is open, each now shows its own title inside the app, on the top bar and at the top of Settings:
+- MyVantage shows **MyVantage**;
+- RemoteVantage shows **Remote MyVantage**.
+
+The home screen labels stay *MyVantage* and *RemoteVantage*, which are short enough not to be cut off under the icon.

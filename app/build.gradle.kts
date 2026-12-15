@@ -27,12 +27,15 @@ android {
         create("home") {
             dimension = "edition"
             resValue("string", "app_name", "MyVantage")
+            // Title inside the app, so it's clear which of the two is running.
+            resValue("string", "app_title", "MyVantage")
             buildConfigField("boolean", "REMOTE", "false")
         }
         create("remote") {
             dimension = "edition"
             applicationId = "com.vantagecontrol.remote"
-            resValue("string", "app_name", "RemoteVantage")
+            resValue("string", "app_name", "RemoteVantage") // launcher label: short enough not to be cut off
+            resValue("string", "app_title", "Remote MyVantage")
             buildConfigField("boolean", "REMOTE", "true")
         }
     }
