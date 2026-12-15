@@ -1,6 +1,6 @@
 # MyVantage & RemoteVantage
 
-A native Android app for controlling a **Vantage InFusion** lighting system directly over your local network. No cloud and no Home Assistant needed. It targets controllers on **3.x firmware** (e.g. 3.6.0.7), and the protocol it uses goes back to 2.x.
+Two native Android apps for controlling a **Vantage InFusion** system directly, with no cloud and no Home Assistant needed. **MyVantage** works on your home network; **RemoteVantage** also works from anywhere over the internet. It targets controllers on **3.x firmware** (e.g. 3.6.0.7), and the protocol it uses goes back to 2.x.
 
 ## ⬇️ Download
 
@@ -17,7 +17,10 @@ Install: open the APK on your phone and allow "install unknown apps" for your br
 
 ```bash
 adb install -r VantageControl.apk
+adb install -r remotevantage.apk
 ```
+
+**First launch of RemoteVantage:** Settings opens. Enter your home's internet address (public IP or a dynamic DNS name), and optionally the controller's home address, plus your username and password. They're stored encrypted on the phone; no address is built into the app.
 
 Needs Android 8.0 (API 26) or newer.
 
@@ -28,6 +31,7 @@ Needs Android 8.0 (API 26) or newer.
 | Apps | MyVantage and RemoteVantage, built together on every release |
 | Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
 | Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage |
+| RemoteVantage needs | Router forwarding ports 2010 and 3010 to the controller (see [Setup](#setup)) |
 | Automated tests | 41, run by CI before every release |
 
 <img src="docs/climate-tab.png" alt="Climate tab" width="280" align="right">
@@ -212,6 +216,8 @@ echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties
 ### Releases & signing
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs on every push to `main`. It builds both signed release APKs with version `1.0.<run number>`, then publishes them as GitHub release `v1.0.<run number>`, attached as `VantageControl.apk` and `remotevantage.apk`. That's why the download links above always point to the newest build.
+
+**Nothing personal in the repo.** The repo and its releases are public, so no home address, name or credential is built into the code or the APKs: everything that identifies a house is entered in the app's encrypted settings. Release v1.0.14 was deleted and the history rewritten for this reason (see the [conversation log](docs/CONVERSATION.md)). Use v1.0.15 or newer.
 
 Signing uses two repo secrets: `KEYSTORE_BASE64` (the base64-encoded `.jks`) and `KEYSTORE_PASSWORD` (key alias `myvantage`). Every release is signed with the same key, so updates install over each other. If the secrets are missing, the release job fails instead of publishing an APK that couldn't update the installed app.
 

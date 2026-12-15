@@ -178,3 +178,29 @@ A check of the address from the internet showed the router didn't yet forward th
 **Still needed for real remote use:** the router must forward 2010 and 3010 (or 2001 and 3001 for unencrypted) to the controller.
 
 **Follow-up: the address was taken out of the build.** Because this repo and its releases are public, a preset address would publish the home's internet address to anyone. It is now typed in once in RemoteVantage's Settings and stored encrypted on the phone, like the password.
+
+## 13. "Remove the address from the repo" and "delete both"
+
+The preset remote address was public in three places:
+1. the code;
+2. release v1.0.14's `remotevantage.apk`;
+3. the repo's history.
+
+The owner asked for all three to be removed:
+- **Code (v1.0.15).** The remote address field now starts empty. RemoteVantage opens Settings on first launch, and the address is entered once and stored encrypted with the password. The published APK was checked and doesn't contain the address.
+- **Release v1.0.14** and its tag were deleted. It was the only build with the address inside.
+- **History.** The two RemoteVantage commits were rewritten so the address never appears:
+  - each file's final contents stayed exactly the same;
+  - the original authors and dates were kept;
+  - `main` was force-pushed and the v1.0.15 tag moved onto the rewritten commit;
+  - a full backup was taken first;
+  - every branch and tag on GitHub was then scanned, and none reach the address;
+  - the push built v1.0.16 as normal.
+
+**What can't be undone from here:**
+- GitHub keeps an orphaned commit readable by its exact ID until it cleans up, and only GitHub Support can purge it sooner.
+- Anything public for a day may already have been copied.
+
+So the real protection stays on the router: forward only the encrypted ports, and use a strong controller password.
+
+**Lesson (also in LESSONS-LEARNED #34):** nothing that identifies a home goes into a public build.
