@@ -69,6 +69,27 @@ class FriendlyErrorTest {
         assertTrue(msg!!, msg.startsWith("Can't reach the controller") && msg.contains("connection refused"))
     }
 
+    @Test fun ipv4AddressesAreTriedFirst() {
+        val v6 = java.net.InetAddress.getByName("2001:db8::1")
+        val v4a = java.net.InetAddress.getByName("192.0.2.1")
+        val v4b = java.net.InetAddress.getByName("192.0.2.2")
+        val v6b = java.net.InetAddress.getByName("2001:db8::2")
+        assertEquals(listOf(v4a, v4b, v6), orderAddresses(listOf(v6, v4a, v6b, v4b)))
+    }
+
+    @Test fun unknownHostNameIsAFriendlyErrorNotAHang() {
+        val start = System.currentTimeMillis()
+        val e = runCatching { openSocket("no-such-host.invalid", 3010, tls = false, timeoutMs = 2_000) }.exceptionOrNull()
+        assertTrue("$e", e is VantageException && (e.message!!.contains("Unknown host") || e.message!!.contains("DNS")))
+        assertTrue(System.currentTimeMillis() - start < 5_000)
+    }
+
+    @Test fun hostNameIsResolvedAndConnected() {
+        java.net.ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1")).use { srv ->
+            openSocket("localhost", srv.localPort, tls = false, timeoutMs = 2_000).close()
+        }
+    }
+
     @Test fun unknownLongMessageFallsBackToType() {
         val raw = java.io.IOException("x".repeat(200))
         assertEquals("Network error with h:1 (IOException)", friendlyError(raw, "h", 1).message)

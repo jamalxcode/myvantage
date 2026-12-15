@@ -28,12 +28,12 @@ Needs Android 8.0 (API 26) or newer.
 
 | | |
 |---|---|
-| Latest app changes | **v1.0.19**, after two full reviews (see [Version history](#version-history)). Later releases may be documentation-only rebuilds of the same code; always install the newest. |
+| Latest app changes | **v1.0.27**: connection robustness review (see [Version history](#version-history)). Later releases may be documentation-only rebuilds of the same code; always install the newest. |
 | Apps | MyVantage and RemoteVantage, built together on every release |
 | Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
 | Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage (remote access still needs the router set up) |
 | RemoteVantage needs | Router forwarding ports 2010 and 3010 to the controller (see [Setup](#setup)) |
-| Automated tests | 50, run by CI before every release |
+| Automated tests | 54, run by CI before every release |
 
 <img src="docs/climate-tab.png" alt="Climate tab" width="280" align="right">
 
@@ -171,7 +171,13 @@ app/src/remote/res/      RemoteVantage's icon colour
 | Failure | What the app does |
 |---|---|
 | Controller unreachable, Wi-Fi drops, controller reboots | Shows an "Offline" banner and keeps the saved device list. Reconnects with backoff (1 s to 30 s), and right away when the network comes back. |
-| Link dies silently (half-open TCP) | `ECHO` keepalive every 60 s; 120 s without data counts as a dead link, which triggers a reconnect. |
+| Link dies silently (half-open TCP) | `ECHO` keepalive every 60 s (30 s remotely). Two unanswered keepalives in a row close the link and reconnect, about 35–45 s after it died remotely (it used to take 90–120 s). A long silence (120 s, 90 s remotely) also counts as dead. |
+| A tap while the link is dropping | The command waits up to 20 s for the reconnect and is then sent. If a command gets no reply, a quick `VERSION` checks the link; if that fails too, the app reconnects and sends level, blind and thermostat commands again (setting them twice is harmless). Scenes and console commands are never sent twice. |
+| Status polling while you tap | Background reads (levels, thermostats, keepalive) step aside, so your command goes next instead of waiting behind them. |
+| Phone has no network at all | Says *No network connection* and waits, instead of failing attempt after attempt; reconnects within seconds when Wi-Fi or mobile data comes back. |
+| Slow or broken DNS (a dynamic DNS name as the remote address) | Lookups time out after 10 s with a clear message. If the name has several addresses, IPv4 is tried first, then the others. |
+| Connection that drops right after connecting, over and over | The backoff only resets after a connection held for 30 s, so a flapping link isn't hammered every second. |
+| Device list service half-answering | After two categories fail, the rest come from the saved list instead of waiting a timeout for each. |
 | Stuck connect or TLS handshake | Every connect, handshake and read has a timeout, and sockets are closed on failure. |
 | TLS stops answering after it has worked | Auto mode stays on TLS for that controller, so a TLS outage never sends the password over plain TCP. |
 | Firmware doesn't answer the `ECHO` keepalive | Switches to `VERSION`, so a quiet house doesn't look like a dead link. |
@@ -200,7 +206,7 @@ app/src/remote/res/      RemoteVantage's icon colour
 
 ### Tests
 
-`app/src/test` has 50 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
+`app/src/test` has 54 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
 - login success, failure and "required" (including a controller that hangs up)
 - paging through objects, malformed objects, and systems with several controllers
 - dropped connections, silent controllers and timeouts
@@ -232,6 +238,7 @@ Every push builds a release, so the numbers skip; these are the milestones. Deta
 
 | Version | What changed |
 |---|---|
+| v1.0.27 | Connection robustness: dead links are noticed in about 40 s instead of up to 2 minutes; a command tapped as the link drops is sent after reconnecting; your taps go before background polling; *No network* is shown and waited out; DNS lookups have a time limit and try every address; flapping links back off; photo app icon (v1.0.26) |
 | v1.0.24 | RemoteVantage connection check: the error stays visible while retrying, faster first answer, clear advice when 2010 isn't forwarded or the router can't reach its own address; in-app titles *MyVantage* / *Remote MyVantage* (v1.0.23) |
 | v1.0.19 | Full review by two reviewers: network switches reconnect at once, wrong passwords aren't retried, controller boot errors are retried, thermostat polls and rollback fixed, password kept on rotation, screen-reader labels, release tag fix |
 | v1.0.18 | RemoteVantage review fixes: no unencrypted fallback once TLS is known, certificate errors on both ports, network change while connecting |

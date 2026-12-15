@@ -5,11 +5,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.xml.sax.Attributes
@@ -21,6 +21,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.StringReader
 import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
 import java.net.Socket
@@ -28,6 +30,9 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.SecureRandom
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
@@ -67,6 +72,12 @@ class LoginException(
  * retrying the other object types on it would only repeat the same timeout.
  */
 class ConfigPortUnreachableException(msg: String, cause: Throwable?) : VantageException(msg, cause)
+
+/** The command was never sent (no connection): always safe to send again on a new connection. */
+class NotSentException(msg: String = "Not connected") : VantageException(msg)
+
+/** The command was sent but no reply came in time. It may or may not have been carried out. */
+class NoReplyException(msg: String) : VantageException(msg)
 
 class CertificateChangedException(host: String, port: Int) : VantageException(
     "The controller at $host:$port presented a different security certificate than before. " +
@@ -182,10 +193,47 @@ internal fun socketReason(e: Throwable): String {
     }
 }
 
+/**
+ * Looks up [host] with a time limit: the system lookup has none, and a slow or broken DNS server
+ * (common on mobile data, or for a dynamic DNS name) would otherwise hang the connection attempt.
+ */
+internal fun resolveHost(host: String, timeoutMs: Int): List<InetAddress> {
+    val f = inThread { InetAddress.getAllByName(host).toList() }
+    val r = try {
+        f.get(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+    } catch (e: TimeoutException) {
+        throw VantageException("Couldn't look up \"$host\" (DNS timed out). Check the phone's internet connection.", e)
+    }
+    return orderAddresses(r.getOrElse { throw it })
+}
+
+/**
+ * IPv4 first: routers forward ports for IPv4, and a name with both kinds of address often has an
+ * IPv6 one that doesn't reach the controller. At most 3 addresses are tried.
+ */
+internal fun orderAddresses(all: List<InetAddress>): List<InetAddress> =
+    (all.filterIsInstance<Inet4Address>() + all.filter { it !is Inet4Address }).distinct().take(3)
+
+/** Connects to the first address of [host] that answers. */
+private fun connectAny(host: String, port: Int, timeoutMs: Int): Socket {
+    val addrs = resolveHost(host, minOf(timeoutMs, 10_000))
+    var last: Throwable? = null
+    for (a in addrs) {
+        val raw = Socket()
+        try {
+            raw.connect(InetSocketAddress(a, port), timeoutMs)
+            return raw
+        } catch (e: Throwable) {
+            runCatching { raw.close() }
+            last = e
+        }
+    }
+    throw last ?: UnknownHostException(host)
+}
+
 internal fun openSocket(host: String, port: Int, tls: Boolean, timeoutMs: Int = 10_000, pins: CertPins? = null): Socket {
-    val raw = Socket()
+    val raw = try { connectAny(host, port, timeoutMs) } catch (e: Throwable) { throw friendlyError(e, host, port) }
     try {
-        raw.connect(InetSocketAddress(host, port), timeoutMs)
         raw.keepAlive = true
         raw.tcpNoDelay = true
         raw.soTimeout = timeoutMs // bounds the TLS handshake; callers set their own read timeout after
@@ -575,7 +623,7 @@ class CommandClient(
     }
 
     private suspend fun write(line: String) = withContext(Dispatchers.IO) {
-        val out = output ?: throw VantageException("Not connected")
+        val out = output ?: throw NotSentException()
         try {
             out.write("$line\n".toByteArray(Charsets.UTF_8))
             out.flush()
@@ -584,25 +632,49 @@ class CommandClient(
         }
     }
 
-    /** Sends a command and waits for its "R:" response line (an "R:ERROR..." line is returned, not thrown). */
-    suspend fun send(cmd: String, timeoutMs: Long = replyTimeoutMs): String {
+    /** User commands waiting to be sent; background reads wait for them, so a tap isn't stuck behind polling. */
+    private val urgentWaiting = AtomicInteger()
+
+    /**
+     * Sends a command and waits for its "R:" response line (an "R:ERROR..." line is returned, not thrown).
+     * [background] commands (status polling, keepalives) let user commands go first.
+     * Throws [NotSentException] if there is no connection, [NoReplyException] if no reply came in time.
+     */
+    suspend fun send(cmd: String, timeoutMs: Long = replyTimeoutMs, background: Boolean = false): String {
         val line = sanitize(cmd)
-        return mutex.withLock {
-            if (!isOpen) throw VantageException("Not connected")
-            val d = CompletableDeferred<String>()
-            pending = line to d
-            try {
-                // The reader may have died between the check above and publishing `pending`.
-                if (disconnected.isCompleted) throw VantageException("Not connected")
-                write(line)
-                withTimeoutOrNull(timeoutMs) { d.await() }
-                    ?: run {
-                        synchronized(orphans) { orphans.addLast(System.nanoTime() / 1_000_000 + ORPHAN_MS) }
-                        throw VantageException("No reply to ${line.substringBefore(' ')}")
-                    }
+        if (!background) urgentWaiting.incrementAndGet()
+        try {
+            // A background command never queues on the lock (the lock is first come, first served, so a
+            // queued poll would still go before a later tap): it takes the lock only when it's free and
+            // no user command is waiting.
+            if (background) {
+                while (true) {
+                    if (!isOpen) throw NotSentException()
+                    if (urgentWaiting.get() == 0 && mutex.tryLock()) break
+                    delay(20)
+                }
+            } else mutex.lock()
+            return try {
+                if (!isOpen) throw NotSentException()
+                val d = CompletableDeferred<String>()
+                pending = line to d
+                try {
+                    // The reader may have died between the check above and publishing `pending`.
+                    if (disconnected.isCompleted) throw NotSentException()
+                    write(line)
+                    withTimeoutOrNull(timeoutMs) { d.await() }
+                        ?: run {
+                            synchronized(orphans) { orphans.addLast(System.nanoTime() / 1_000_000 + ORPHAN_MS) }
+                            throw NoReplyException("No reply to ${line.substringBefore(' ')}")
+                        }
+                } finally {
+                    if (pending?.second === d) pending = null
+                }
             } finally {
-                if (pending?.second === d) pending = null
+                mutex.unlock()
             }
+        } finally {
+            if (!background) urgentWaiting.decrementAndGet()
         }
     }
 
@@ -684,7 +756,7 @@ private fun <T> inThread(block: () -> T): CompletableFuture<Result<T>> {
 
 /** True if something accepts a TCP connection on [port] within 3 s (no data is sent). */
 internal fun portAnswers(host: String, port: Int): Boolean = runCatching {
-    Socket().use { it.connect(InetSocketAddress(host, port), 3_000) }
+    connectAny(host, port, 3_000).close()
 }.isSuccess
 
 /**

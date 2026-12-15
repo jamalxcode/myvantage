@@ -74,6 +74,10 @@
 40. **An error should say what to do, not which exception fired.** "SocketTimeoutException" told the owner nothing. Checking whether the config port answers turns it into "the address is right; forward port 3010 on your router".
 41. **Watch the screen over time, not once.** The error was correct but lived only in the 1–2 s backoff pause; a single check after the failure looked fine. Sampling every few seconds showed users mostly saw "Connecting…".
 42. **Test against the real network when it's safe.** Connecting to the owner's real address (no username, so nothing secret sent) reproduced the report exactly; a simulator that answers "refused" instead of silently dropping hides timeouts. The simulator now has `--silent=` ports for this.
+43. **A keepalive that isn't answered must count.** It was sent, its timeout swallowed, and the link kept for another minute and a half. A silent mobile network is the common case, not the rare one.
+44. **Retry by what the command does, not by the error.** Resending a level is harmless; resending "start scene" may run it twice. Knowing whether a command was *sent* (NotSent vs NoReply) is what makes a safe retry possible.
+45. **A fair lock isn't a priority queue.** Polls already waiting on the lock still go before a later tap. Background work has to stay out of the queue, not just yield at the door; the test proved the first version didn't help.
+46. **The system DNS lookup has no timeout.** Anything that resolves a name in the connect path needs its own limit.
 
 ## Next time / ideas
 

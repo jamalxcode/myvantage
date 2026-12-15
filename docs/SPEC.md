@@ -189,7 +189,7 @@ Each request is one XML document. Its reply ends with the matching closing tag (
 | Login (if username set) | `LOGIN "user" "pass"` (quotes doubled inside values) | `R:ERROR:23` (login failed) or `:21` raises **LoginException**; any other error (e.g. a controller still starting up) is an ordinary, retried failure |
 | Login check (no username) | `VERSION` | Error 21 raises **LoginException** |
 | Subscribe | `STATUS LOAD`, `STATUS BLIND`, `STATUS THERMOP`, `STATUS THERMFAN`, `STATUS TEMP` | An error is logged only |
-| Keepalive, every 60 s | `ECHO`, or `VERSION` if `ECHO` gets no reply or an error once | A reply within 5 s |
+| Keepalive, every 60 s (30 s remotely) | `ECHO`, or `VERSION` if `ECHO` gets no reply or an error once | A reply within 5 s (10 s remotely). After a miss the next check comes after 5 s; two misses in a row close the link and the session reconnects. |
 
 **Reading state**
 
@@ -262,6 +262,12 @@ App hidden ──► session cancelled, sockets closed, state Idle
 ```
 - **Only while visible.** Sessions run only while the app is visible (`ProcessLifecycleOwner`). Going to the background closes the sockets.
 - **Backoff:** retries wait 1 s, doubling to at most 30 s, and reset after a session reaches Connected.
+- **No network:** when `ConnectivityManager.activeNetwork` is null the loop shows *No network connection* and waits for the network callback (re-checking every 30 s) instead of attempting.
+- **Backoff reset:** only after a session stayed connected for 30 s, so a link that drops right after connecting keeps backing off.
+- **Commands survive a reconnect** (`sendReliably`): with no live connection a command waits up to 20 s for one. `NotSentException` (nothing went out) is always resent on the new connection. On `NoReplyException` a 4 s `VERSION` checks the link; if that fails the client is closed (reconnect) and idempotent commands (levels, blinds, thermostat) are sent again, at most twice. `Task.Start` and console commands are never resent.
+- **Priority:** background sends (level reads, thermostat polls, keepalive) never queue on the command lock; they take it only when it's free and no user command is waiting.
+- **DNS:** host names are looked up with a 10 s limit (the system lookup has none). IPv4 addresses are tried first, up to 3 addresses.
+- **Config fetch:** after two categories fail, the rest use the saved list.
 - **The last error stays on screen while retrying** (`Connecting.lastError`), with a *Retry now* button, until a session connects or the user changes something. An attempt over the internet can take 20 s, and the error state itself only lasts for the backoff pause, so otherwise the reason would flash by.
 - **Config port unreachable:** if the device-list port can't be opened at all (`ConfigPortUnreachableException`), loading stops at once instead of timing out once per object type, and the error says to forward that port (typically 2010).
 - **Home Wi-Fi without a home address (RemoteVantage):** if the remote address fails while on Wi-Fi and no home address is set, the error adds that many routers can't reach their own internet address from inside, so the home address should be entered too. A retry tap or a network change wakes the wait early.

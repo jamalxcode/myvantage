@@ -368,3 +368,29 @@ So port 2001 can read the device list but can't switch anything. No app change c
 - The "only 2001 answers" error now also says: *"Can't change the router? Use a VPN app such as Tailscale…"*.
 
 **Security note to the owner:** port 2001 answered configuration requests from the internet without a login, so the house's device list is readable by anyone who finds it. It can't be used to control anything. Removing that forward, or turning on authentication in Design Center, closes this.
+
+## 21. "Make this the icon for both"
+
+The owner's photo became the launcher icon of both apps (v1.0.26), cropped so the face stays inside round, squircle and square icon shapes. Both apps now share the icon; the name under it and the in-app title still tell them apart.
+
+## 22. "Review RemoteVantage, especially communication: make it more robust and self-recovering"
+
+Review of the connection code found these weak spots, all fixed in v1.0.27:
+
+| Problem | Fix |
+|---|---|
+| A dead mobile link (no reset, just silence) was only noticed by the 90 s read timeout; a missed keepalive was ignored | Two unanswered keepalives close the link; the second check comes 5 s after the first miss |
+| A tap just as the link dropped failed with "Not connected" | The command waits up to 20 s for the reconnect, then goes out |
+| A command with no reply just failed, even when the link was dead | A quick `VERSION` checks the link; if dead, reconnect and resend level/blind/thermostat commands (scenes are never resent) |
+| A tap could wait behind several queued status reads (up to 6 s each remotely) | Background reads step aside for user commands |
+| With no network at all, attempts kept failing every 30 s with socket errors | "No network connection", wait for the network callback |
+| The system DNS lookup has no time limit; only the first address of a name was tried | 10 s limit; IPv4 first, then the other addresses |
+| A link that dropped right after connecting reset the backoff to 1 s every time | Reset only after 30 s connected |
+| A half-answering device list service cost a timeout per category | Stop after two failures; use the saved list |
+
+**Tested on the emulator** with the fake controller, using RemoteVantage over the "remote" route:
+- Controller frozen (connection open, nothing answers): noticed after about 35 s (before: 90–120 s). After unfreezing, reconnected within 2 s.
+- Light tapped while frozen: after the controller came back it was reconnected and the command resent; the light ended on, no error shown.
+- Wi-Fi and mobile data off: "No network connection…" at once; reconnected 2 s after the network came back.
+- 54 unit tests; the new priority test fails when the old queueing is put back.
+

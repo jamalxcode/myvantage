@@ -126,7 +126,8 @@ class CommandClientTest {
     @Test fun timeoutDoesNotBreakLaterCommands() = runBlocking {
         controller().use { fake ->
             val c = CommandClient(settings(fake.port), scope, replyTimeoutMs = 300); c.connect()
-            try { c.send("SILENT"); fail() } catch (e: VantageException) { assertTrue(e.message!!.contains("No reply")) }
+            // NoReplyException: sent, so the app must not blindly send it again.
+            try { c.send("SILENT"); fail() } catch (e: NoReplyException) { assertTrue(e.message!!.contains("No reply")) }
             assertEquals("R:GETLOAD 3 50.000", c.send("GETLOAD 3"))
             c.close()
         }
@@ -140,7 +141,8 @@ class CommandClientTest {
             assertTrue("should fail well before the 10s timeout", System.currentTimeMillis() - start < 3_000)
             withTimeout(2_000) { c.disconnected.await() }
             assertFalse(c.isOpen)
-            try { c.send("GETLOAD 1"); fail() } catch (e: VantageException) { assertTrue(e.message!!.contains("Not connected")) }
+            // NotSentException: nothing went out, so it's safe to send again after reconnecting.
+            try { c.send("GETLOAD 1"); fail() } catch (e: NotSentException) { assertTrue(e.message!!.contains("Not connected")) }
         }
     }
 
@@ -223,6 +225,25 @@ class CommandClientTest {
             // The fake handles commands in order: SLOWBAD's R:ERROR arrives first, while GETLOAD waits.
             // It belongs to the timed-out command, so GETLOAD must get its own reply.
             assertEquals("R:GETLOAD 2 50.000", c.send("GETLOAD 2", timeoutMs = 2_000))
+            c.close()
+        }
+    }
+
+    @Test fun backgroundReadsLetUserCommandsGoFirst() = runBlocking {
+        controller().use { fake ->
+            val c = CommandClient(settings(fake.port), scope); c.connect()
+            val order = java.util.Collections.synchronizedList(mutableListOf<String>())
+            // Two polling loops, each sending slow reads one after another (400 ms per reply).
+            val pollers = (1..2).map { n ->
+                scope.async { repeat(3) { c.send("INVOKE $n Thermostat.GetHeatSetPoint", background = true); order += "bg$n" } }
+            }
+            delay(100)
+            c.send("GETLOAD 5"); order += "user"
+            pollers.forEach { it.await() }
+            // Only the read already in progress when the user tapped goes first; without priority the
+            // other poller's read, already queued, would go first too.
+            assertTrue("user command waited too long: $order", order.indexOf("user") <= 1)
+            assertEquals(7, order.size)
             c.close()
         }
     }

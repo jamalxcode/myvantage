@@ -366,12 +366,26 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         if (!blocked) _state.value = ConnState.Idle
     }
 
+    /** True when the phone has no network at all, so an attempt can only fail. */
+    private fun offline(): Boolean = runCatching {
+        val cm = connectivity ?: return false
+        cm.activeNetwork == null
+    }.getOrDefault(false)
+
     private suspend fun sessionLoop(s: SavedSettings) {
         var backoff = 1_000L
         while (true) {
-            var reachedConnected = false
+            if (offline()) {
+                // Trying now would only fail; the network callback wakes us as soon as one is back.
+                _state.value = ConnState.Error("No network connection. Waiting for Wi-Fi or mobile data…", retrying = true)
+                kick.tryReceive()
+                withTimeoutOrNull(30_000) { kick.receive() }
+                if (offline()) continue
+                backoff = 1_000L
+            }
+            var connectedAt = 0L
             try {
-                runSession(s) { reachedConnected = true }
+                runSession(s) { connectedAt = System.currentTimeMillis() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: CertificateChangedException) {
@@ -391,7 +405,9 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = ConnState.Error(retryError!!, retrying = true)
                 appendLog("! ${e.message ?: e}")
             }
-            if (reachedConnected) backoff = 1_000L
+            // A connection that held for a while: the next drop is a fresh problem, retry quickly. One that
+            // drops right after connecting keeps backing off, so a flapping link isn't hammered.
+            if (connectedAt > 0 && System.currentTimeMillis() - connectedAt >= 30_000) backoff = 1_000L
             kick.tryReceive() // ignore wake-ups sent while the session was running
             withTimeoutOrNull(backoff) { kick.receive() }
             backoff = (backoff * 2).coerceAtMost(30_000)
@@ -496,15 +512,39 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             // Keepalive, like aiovantage: ECHO every 60s. The reader's 120s timeout catches dead links.
             // If this firmware doesn't answer ECHO, switch to VERSION, which every firmware answers;
             // otherwise a quiet house would hit the read timeout and reconnect every two minutes.
+            // Two keepalives in a row without a reply mean the link is dead (typically a mobile network
+            // that dropped the connection without telling either side): reconnect now rather than wait
+            // for the read timeout. After a miss the next check comes sooner.
             var keepalive = "ECHO"
+            var misses = 0
             while (true) {
-                val lost = withTimeoutOrNull(if (route.away) 30_000L else 60_000L) { c.disconnected.await() }
+                val wait = if (misses > 0) 5_000L else if (route.away) 30_000L else 60_000L
+                val lost = withTimeoutOrNull(wait) { c.disconnected.await() }
                 if (lost != null) throw VantageException("Connection lost: ${lost.message ?: lost.javaClass.simpleName}")
                 // Waits for the reply so a late reply can't be taken as another command's answer.
-                val r = try { c.send(keepalive, timeoutMs = if (route.away) 10_000 else 5_000) } catch (e: VantageException) { null }
-                if (keepalive == "ECHO" && (r == null || r.startsWith("R:ERROR")) && c.isOpen) {
-                    appendLog("Controller didn't answer ECHO; using VERSION as keepalive")
-                    keepalive = "VERSION"
+                val r = try {
+                    c.send(keepalive, timeoutMs = if (route.away) 10_000 else 5_000, background = true)
+                } catch (e: NoReplyException) {
+                    null
+                } catch (e: VantageException) {
+                    continue // the connection just closed: the check at the top of the loop reports it
+                }
+                when {
+                    r == null -> {
+                        misses++
+                        if (misses >= 2) {
+                            c.close()
+                            throw VantageException("The controller stopped answering; reconnecting")
+                        }
+                        // Some firmware doesn't answer ECHO at all; VERSION is answered by every one.
+                        if (keepalive == "ECHO") { appendLog("Controller didn't answer ECHO; using VERSION as keepalive"); keepalive = "VERSION" }
+                    }
+                    keepalive == "ECHO" && r.startsWith("R:ERROR") -> {
+                        appendLog("Controller refused ECHO; using VERSION as keepalive")
+                        keepalive = "VERSION"
+                        misses = 0
+                    }
+                    else -> misses = 0
                 }
             }
         } finally {
@@ -522,7 +562,10 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun loadConfig(cfg: ConfigClient, host: String): Map<Int, Device> {
         val cached = store.loadDevices(host)
         var failure: Throwable? = null
-        suspend fun fetch(types: List<String>): List<VObject>? = try {
+        var failures = 0
+        suspend fun fetch(types: List<String>): List<VObject>? = if (failures >= 2) null else try {
+            // After two failures the service is clearly not answering properly: use the saved list for
+            // the rest instead of waiting a timeout for each remaining category.
             cfg.fetchObjects(types)
         } catch (e: LoginException) {
             throw e
@@ -535,6 +578,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: Throwable) {
             Log.w(TAG, "Fetching $types failed", e)
             failure = failure ?: e
+            failures++
             cfg.reset() // reconnects on the next fetch
             null
         }
@@ -562,7 +606,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         // Optional: without it the thermostat is still read by polling, so a failure here doesn't
         // count as a partial configuration.
         val thermostatVids = result.values.filter { it.kind == Kind.CLIMATE }.map { it.vid }.toSet()
-        tempChildren = if (thermostatVids.isEmpty()) emptyMap() else try {
+        tempChildren = if (thermostatVids.isEmpty() || failures >= 2) emptyMap() else try {
             cfg.fetchObjects(listOf("Temperature")).mapNotNull { o ->
                 val parent = o.fields["Parent"]?.toIntOrNull() ?: return@mapNotNull null
                 val pos = o.fields["Parent.Position"]?.toIntOrNull() ?: return@mapNotNull null
@@ -601,7 +645,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             for (d in list) {
                 if (misses >= 3 || !c.isOpen) return
                 val r = try {
-                    c.send(request(d.vid), timeoutMs = readTimeoutMs)
+                    c.send(request(d.vid), timeoutMs = readTimeoutMs, background = true)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -629,7 +673,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         suspend fun ask(cmd: String, parse: (String) -> String?): String? {
             if (silent) return null
             return try {
-                val r = c.send(cmd, timeoutMs = readTimeoutMs)
+                val r = c.send(cmd, timeoutMs = readTimeoutMs, background = true)
                 if (r.startsWith("R:ERROR")) null else parse(r)
             } catch (e: CancellationException) {
                 throw e
@@ -714,34 +758,77 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The live command connection, or null after telling the user and starting a reconnect. */
-    private fun liveClient(): CommandClient? {
-        val client = cmd
-        if (client == null || !client.isOpen || _state.value != ConnState.Connected) {
-            notify("Not connected to the controller")
-            connect()
-            return null
+    /**
+     * The live command connection. If there is none (the link just dropped), starts a reconnect and
+     * waits up to [waitMs] for it, so a tap made during a short outage still goes through.
+     */
+    private suspend fun awaitClient(waitMs: Long = 20_000): CommandClient? {
+        fun live() = cmd?.takeIf { it.isOpen && _state.value == ConnState.Connected }
+        live()?.let { return it }
+        connect()
+        if (blocked || !inForeground) return null
+        return withTimeoutOrNull(waitMs) {
+            while (true) {
+                live()?.let { return@withTimeoutOrNull it }
+                if (blocked) return@withTimeoutOrNull null
+                delay(100)
+            }
+            @Suppress("UNREACHABLE_CODE") null
         }
-        return client
+    }
+
+    /**
+     * After a command got no reply: checks the connection with a quick VERSION. If that isn't answered
+     * either, the link is dead, so it's closed at once and the session reconnects.
+     */
+    private suspend fun linkAlive(client: CommandClient): Boolean {
+        if (!client.isOpen) return false
+        val ok = try { client.send("VERSION", timeoutMs = 4_000) ; true } catch (e: VantageException) { false }
+        if (!ok) { appendLog("! No reply from the controller; reconnecting"); client.close() }
+        return ok
+    }
+
+    /**
+     * Sends [line] and returns the reply. Survives a dropped connection: a command that was never sent
+     * is sent on the new connection; one that got no reply is sent again only if [idempotent] (setting
+     * a level twice is harmless; starting a scene twice may not be).
+     */
+    private suspend fun sendReliably(line: String, idempotent: Boolean): String {
+        var attempt = 0
+        while (true) {
+            val client = awaitClient() ?: throw NotSentException("Not connected to the controller")
+            appendLog("> $line")
+            try {
+                return client.send(line).also { appendLog(it) }
+            } catch (e: NotSentException) {
+                if (++attempt > 2) throw e
+            } catch (e: NoReplyException) {
+                val alive = linkAlive(client)
+                if (!idempotent || alive || ++attempt > 2) throw e
+                appendLog("Sending again after reconnecting: $line")
+            } catch (e: VantageException) {
+                // The connection broke while sending: it's unknown whether the controller got it.
+                if (!idempotent || ++attempt > 2) throw e
+            }
+        }
     }
 
     /** Sends a command; reports failures to the user and runs [onFail] (e.g. to undo an optimistic update). */
-    private fun command(c: String, onFail: () -> Unit = {}) {
-        val client = liveClient() ?: run { onFail(); return }
+    private fun command(c: String, idempotent: Boolean = true, onFail: () -> Unit = {}) {
         viewModelScope.launch {
-            appendLog("> $c")
             try {
-                val r = client.send(c)
-                appendLog(r)
+                val r = sendReliably(c, idempotent)
                 if (r.startsWith("R:ERROR")) {
                     notify(describeCommandError(r))
                     onFail()
                 }
             } catch (e: CancellationException) {
+                onFail()
                 throw e
             } catch (e: Throwable) {
                 appendLog("! ${e.message}")
-                notify("Command failed: ${e.message ?: e.javaClass.simpleName}")
+                notify(if (e is NotSentException) "Not connected to the controller; nothing was sent"
+                    else "Command failed: ${e.message ?: e.javaClass.simpleName}")
                 onFail()
             }
         }
@@ -762,7 +849,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
 
     /** [action] is Open, Close or Stop (aiovantage: INVOKE <vid> Blind.Open etc.). */
     fun blind(vid: Int, action: String) = command("INVOKE $vid Blind.$action")
-    fun runScene(vid: Int) = command("INVOKE $vid Task.Start")
+    fun runScene(vid: Int) = command("INVOKE $vid Task.Start", idempotent = false)
 
     /** [mode] 0 Off, 1 Cool, 2 Heat, 3 Auto. */
     fun setClimateMode(vid: Int, mode: Int) {
@@ -792,17 +879,13 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     private fun climateCommand(vid: Int, method: String, arg: String, classic: String, change: (Climate) -> Climate) {
         val before = _devices.value[vid]?.climate ?: Climate()
         val after = change(before)
-        val client = liveClient() ?: return
         climateEpoch.merge(vid, 1, Int::plus)
         updateClimate(vid) { change(it) }
         // Put back only the field this command changed, and only if it still shows the optimistic value:
         // other fields (e.g. the room temperature) may have been updated meanwhile.
         val undo = { updateClimate(vid) { revertChange(it, before, after) } }
         viewModelScope.launch {
-            suspend fun send(line: String): String {
-                appendLog("> $line")
-                return client.send(line).also { appendLog(it) }
-            }
+            suspend fun send(line: String): String = sendReliably(line, idempotent = true)
             try {
                 val key = "$vid:$method"
                 var r = if (key in useClassic) null else send("INVOKE $vid Thermostat.$method $arg")
@@ -817,12 +900,13 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                     undo()
                 }
                 delay(1_500) // give the thermostat a moment before reading back
-                if (client.isOpen) readClimate(client, vid)
+                cmd?.takeIf { it.isOpen }?.let { readClimate(it, vid) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 appendLog("! ${e.message}")
-                notify("Command failed: ${e.message ?: e.javaClass.simpleName}")
+                notify(if (e is NotSentException) "Not connected to the controller; nothing was sent"
+                    else "Command failed: ${e.message ?: e.javaClass.simpleName}")
                 undo()
             }
         }
@@ -832,7 +916,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         val l = line.trim()
         if (l.isEmpty()) return
         if (l.startsWith("LOGIN", ignoreCase = true)) { notify("Set credentials in Settings instead"); return }
-        command(l)
+        command(l, idempotent = false)
     }
 
     override fun onCleared() {
