@@ -322,3 +322,27 @@ So the owner can always tell which app is open, each now shows its own title ins
 - RemoteVantage shows **Remote MyVantage**.
 
 The home screen labels stay *MyVantage* and *RemoteVantage*, which are short enough not to be cut off under the icon.
+
+## 19. "Check remotevantage.apk for issues, especially connectivity"
+
+**How it was tested:**
+- The published v1.0.23 RemoteVantage was checked: it is signed with the release key and labelled correctly.
+- It was then run on an emulator on mobile data, against the owner's real internet address. No username was entered, so nothing secret was sent.
+- The simulated controller gained a `--silent=` option. It makes a port accept connections but never answer, which is what a router that drops a port looks like to the app.
+
+**Found and fixed:**
+1. **The reason for a failure only flashed on screen.** Each attempt over the internet takes about 20 s, but the error showed only during the 1–2 s pause before the next retry, so the screen mostly said "Connecting remotely…". This is what the owner saw. Now the last error stays on screen, with *Retry now*, until a connection works.
+2. **The first answer was slow.** Encrypted and unencrypted ports were tried one after the other. They are now tried at the same time. Against the real address the reason now appears after about 19 s.
+3. **Router forwarding 3010 but not 2010:** the app logged in, then spent about 100 s on "Reading configuration…" before a bare "Timed out talking to …:2010". It now stops after the first timeout (about 20 s) and says to forward port 2010.
+4. **At home on Wi-Fi with only the remote address set:** many routers can't reach their own internet address from inside. The error now says so, and suggests entering the home address too.
+
+**Rechecked on the emulator:**
+- the real address;
+- a router forwarding only 3010;
+- home Wi-Fi with no home address;
+- a normal encrypted connection, including a Wi-Fi to mobile data switch (reconnected in 5 s);
+- the unencrypted fallback on first setup.
+
+There are 50 automated tests: one is new and one was updated.
+
+**Still to do on the owner's router:** forward 3010 and 2010 to the controller, and remove the 2001 forward.

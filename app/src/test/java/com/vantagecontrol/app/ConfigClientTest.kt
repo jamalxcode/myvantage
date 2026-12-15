@@ -125,8 +125,9 @@ class ConfigClientTest {
         try {
             ConfigClient(settings(port)).use { it.fetchObjects(listOf("Load")) }
             fail("expected VantageException")
-        } catch (e: VantageException) {
-            assertTrue(e.message, e.message!!.contains("Can't connect"))
+        } catch (e: ConfigPortUnreachableException) {
+            // A distinct type, so loading stops at once instead of timing out on every object type.
+            assertTrue(e.message, e.message!!.contains("port $port doesn't answer (connection refused)") && e.message!!.contains("forward"))
         }
     }
 

@@ -9,6 +9,8 @@ Usage:  python3 tools/fake_vantage.py [logfile] [--tls] [--no-echo]
              openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 30 -subj /CN=InFusion
   --classic-thermo  refuse INVOKE Thermostat.*; only the classic GETTHERMTEMP/THERMOP/... work
   --no-echo  don't answer ECHO, like firmware that lacks it (tests the VERSION keepalive)
+  --silent=2010,2001  these ports accept connections but never answer, like a router that
+             silently drops them (the app sees a timeout, not "connection refused")
 From the Android emulator the host machine is 10.0.2.2."""
 import re, socketserver, threading, time, sys
 
@@ -165,8 +167,14 @@ class Host(socketserver.StreamRequestHandler):
 class TS(socketserver.ThreadingTCPServer):
     allow_reuse_address = True; daemon_threads = True
 
+class Silent(socketserver.BaseRequestHandler):
+    def handle(self): time.sleep(3600)
+
+silent = {int(p) for a in sys.argv if a.startswith("--silent=") for p in a.split("=", 1)[1].split(",") if p}
+
 import ssl, os
 for port, h in ((2001, ACI), (3001, Host)):
+    if port in silent: h = Silent
     threading.Thread(target=TS(("0.0.0.0", port), h).serve_forever, daemon=True).start()
 if "--tls" in sys.argv:
     # Like a real controller: TLS on 2010/3010 with a self-signed certificate.
@@ -174,6 +182,9 @@ if "--tls" in sys.argv:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(os.path.join(here, "cert.pem"), os.path.join(here, "key.pem"))
     for port, h in ((2010, ACI), (3010, Host)):
+        if port in silent:
+            threading.Thread(target=TS(("0.0.0.0", port), Silent).serve_forever, daemon=True).start()
+            continue
         srv = TS(("0.0.0.0", port), h)
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
         threading.Thread(target=srv.serve_forever, daemon=True).start()

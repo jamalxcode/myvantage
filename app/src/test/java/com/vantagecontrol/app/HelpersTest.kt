@@ -52,6 +52,15 @@ class FriendlyErrorTest {
         }
     }
 
+    @Test fun plainIsUsedWhenTlsPortHangs() {
+        // The TLS port accepts but never answers (handshake times out); plain works: Auto picks plain.
+        java.net.ServerSocket(0).use { hang -> java.net.ServerSocket(0).use { plain ->
+            val start = System.nanoTime()
+            assertEquals(false, detectTls("127.0.0.1", 1_500, tlsPort = hang.localPort, plainPort = plain.localPort, configPorts = emptyList()))
+            assertTrue((System.nanoTime() - start) / 1_000_000 < 4_000)
+        } }
+    }
+
     @Test fun nothingOpenSaysCheckAddress() {
         val closed = java.net.ServerSocket(0).let { val p = it.localPort; it.close(); p }
         val msg = try {

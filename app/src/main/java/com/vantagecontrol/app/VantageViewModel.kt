@@ -56,7 +56,8 @@ data class Device(
 
 sealed interface ConnState {
     data object Idle : ConnState
-    data class Connecting(val step: String) : ConnState
+    /** [lastError]: why the previous attempt failed, kept on screen while this one runs. */
+    data class Connecting(val step: String, val lastError: String? = null) : ConnState
     data object Connected : ConnState
     /** [retrying] is false when the app has given up (bad login) until the user acts. */
     data class Error(val message: String, val retrying: Boolean) : ConnState
@@ -314,7 +315,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         val remote = saved.remoteHost
         if (remote.isEmpty()) return Route(home, pickTls(saved, home, 5_000, probe = false), away = false)
         if (home.isNotEmpty() && onLocalNetwork()) {
-            _state.value = ConnState.Connecting("Looking for the controller at home…")
+            _state.value = connecting("Looking for the controller at home…")
             try {
                 return Route(home, pickTls(saved, home, 3_000, probe = true), away = false)
             } catch (e: CancellationException) {
@@ -323,14 +324,24 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 appendLog("Not reachable at home (${e.message}); using the remote address")
             }
         }
-        _state.value = ConnState.Connecting("Connecting remotely…")
-        return Route(remote, pickTls(saved, remote, 15_000, probe = false), away = true)
+        _state.value = connecting("Connecting remotely…")
+        return try {
+            Route(remote, pickTls(saved, remote, 15_000, probe = false), away = true)
+        } catch (e: CertificateChangedException) {
+            throw e
+        } catch (e: VantageException) {
+            // At home, many routers can't reach their own internet address from inside (no "NAT loopback").
+            if (home.isEmpty() && onLocalNetwork()) throw VantageException(
+                "${e.message} If you're on your home Wi-Fi, also enter the controller's home address in " +
+                    "Settings: many routers can't reach their own internet address from inside.", e)
+            throw e
+        }
     }
 
     /** Starts a session if none is running. [force] restarts it (e.g. the user tapped retry). */
     /** [user]: the user asked (Retry, Save, Forget), which also lifts a login or certificate block. */
     fun connect(force: Boolean = false, user: Boolean = force) {
-        if (user) blocked = false else if (blocked) return
+        if (user) { blocked = false; retryError = null } else if (blocked) return
         val s = _settings.value ?: return
         if (!inForeground || storeOrNull == null) return
         if (!force && session?.isActive == true) { kick.trySend(Unit); return }
@@ -338,6 +349,14 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         cmd?.close()
         session = viewModelScope.launch { sessionLoop(s) }
     }
+
+    /**
+     * Why the last attempt failed, while retrying. Each attempt can take 20 s or more over the internet,
+     * and the error state itself only lasts for the short backoff pause, so without this the reason
+     * would flash by and the screen would mostly say "Connecting…".
+     */
+    @Volatile private var retryError: String? = null
+    private fun connecting(step: String) = ConnState.Connecting(step, retryError)
 
     private fun disconnect() {
         session?.cancel()
@@ -368,7 +387,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 return
             } catch (e: Throwable) {
                 Log.w(TAG, "Session ended", e)
-                _state.value = ConnState.Error(e.message ?: e.javaClass.simpleName, retrying = true)
+                retryError = e.message ?: e.javaClass.simpleName
+                _state.value = ConnState.Error(retryError!!, retrying = true)
                 appendLog("! ${e.message ?: e}")
             }
             if (reachedConnected) backoff = 1_000L
@@ -379,7 +399,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun runSession(saved: SavedSettings, onConnected: () -> Unit) = coroutineScope {
-        _state.value = ConnState.Connecting("Finding controller…")
+        _state.value = connecting("Finding controller…")
         _route.value = null
         val gen = networkGen
         fun checkNetwork() { if (networkGen != gen) throw VantageException("Network changed; reconnecting") }
@@ -405,7 +425,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         try {
             // Host commands first: with a saved device list the controls work as soon as we're logged
             // in, and the configuration is refreshed in the background. Without one, wait for it.
-            _state.value = ConnState.Connecting("Logging in…")
+            _state.value = connecting("Logging in…")
             val c = if (route.away) CommandClient(s, this, readTimeoutMs = 90_000, replyTimeoutMs = 15_000)
                 else CommandClient(s, this)
             client = c
@@ -434,12 +454,14 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             _route.value = route
             val cached = _devices.value.values.toList()
             if (cached.isEmpty()) {
-                _state.value = ConnState.Connecting("Reading configuration…")
+                _state.value = connecting("Reading configuration…")
                 val all = refreshConfig()
+                retryError = null
                 _state.value = ConnState.Connected
                 onConnected()
                 launch { readInitialLevels(c, all) }
             } else {
+                retryError = null
                 _state.value = ConnState.Connected
                 onConnected()
                 launch {
@@ -506,6 +528,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             throw e
         } catch (e: CertificateChangedException) {
             throw e
+        } catch (e: ConfigPortUnreachableException) {
+            throw e // the port doesn't answer at all: don't wait a timeout for every object type
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {

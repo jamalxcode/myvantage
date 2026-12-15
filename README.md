@@ -33,7 +33,7 @@ Needs Android 8.0 (API 26) or newer.
 | Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
 | Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage (remote access still needs the router set up) |
 | RemoteVantage needs | Router forwarding ports 2010 and 3010 to the controller (see [Setup](#setup)) |
-| Automated tests | 49, run by CI before every release |
+| Automated tests | 50, run by CI before every release |
 
 <img src="docs/climate-tab.png" alt="Climate tab" width="280" align="right">
 
@@ -171,6 +171,9 @@ app/src/remote/res/      RemoteVantage's icon colour
 | Controller's certificate changes (possible interception) | Refuses to connect and explains why; never falls back to unencrypted. **Forget certificates** in Settings accepts a replaced controller. |
 | RemoteVantage on someone else's Wi-Fi | The home address doesn't answer (or has the wrong certificate), so it uses the remote address. Once the controller's certificate is known, an unencrypted answer never gets the password. |
 | Encrypted port blocked on the way (remote) | Once TLS is known, the app keeps retrying TLS instead of dropping to unencrypted. |
+| Can't connect over the internet | The reason stays on screen while the app keeps retrying, instead of flashing by between attempts. |
+| Router forwards 3010 but not 2010 | Says to forward 2010 within about 20 s, instead of 100 s of "Reading configuration…". |
+| At home on Wi-Fi with only the remote address set | Explains that many routers can't reach their own internet address from inside, and to enter the home address too. |
 | Router forwards some ports but not the command port | The error says the address is right and which port to forward (3010), instead of a bare timeout. |
 | Network changes while connecting | The session starts over, so home/away is chosen for the new network. |
 | Wrong password | Stops and shows the error, also after reopening the app; only Retry, Save or Forget tries again, so a bad password isn't sent over and over. |
@@ -182,7 +185,7 @@ app/src/remote/res/      RemoteVantage's icon colour
 
 ### Tests
 
-`app/src/test` has 49 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
+`app/src/test` has 50 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
 - login success, failure and "required" (including a controller that hangs up)
 - paging through objects, malformed objects, and systems with several controllers
 - dropped connections, silent controllers and timeouts
@@ -214,6 +217,7 @@ Every push builds a release, so the numbers skip; these are the milestones. Deta
 
 | Version | What changed |
 |---|---|
+| v1.0.24 | RemoteVantage connection check: the error stays visible while retrying, faster first answer, clear advice when 2010 isn't forwarded or the router can't reach its own address; in-app titles *MyVantage* / *Remote MyVantage* (v1.0.23) |
 | v1.0.19 | Full review by two reviewers: network switches reconnect at once, wrong passwords aren't retried, controller boot errors are retried, thermostat polls and rollback fixed, password kept on rotation, screen-reader labels, release tag fix |
 | v1.0.18 | RemoteVantage review fixes: no unencrypted fallback once TLS is known, certificate errors on both ports, network change while connecting |
 | v1.0.15 | Remote address typed in Settings, not built in; v1.0.14 deleted and history rewritten to remove it |

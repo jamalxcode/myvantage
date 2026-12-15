@@ -72,6 +72,8 @@
 38. **Prove a regression test catches its bug.** Temporarily undoing three fixes made exactly three new tests fail, which shows they test the right thing.
 39. **"Stop retrying" must survive the app lifecycle.** Going to the background reset the error to "Paused", hiding the Retry button, and reopening the app quietly retried a bad password. A blocked flag, cleared only by the user, fixes both.
 40. **An error should say what to do, not which exception fired.** "SocketTimeoutException" told the owner nothing. Checking whether the config port answers turns it into "the address is right; forward port 3010 on your router".
+41. **Watch the screen over time, not once.** The error was correct but lived only in the 1–2 s backoff pause; a single check after the failure looked fine. Sampling every few seconds showed users mostly saw "Connecting…".
+42. **Test against the real network when it's safe.** Connecting to the owner's real address (no username, so nothing secret sent) reproduced the report exactly; a simulator that answers "refused" instead of silently dropping hides timeouts. The simulator now has `--silent=` ports for this.
 
 ## Next time / ideas
 

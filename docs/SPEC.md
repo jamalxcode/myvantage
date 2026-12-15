@@ -79,7 +79,7 @@ The controller exposes two TCP services. The app uses both.
 | TLS | Always 2010/3010 |
 | Plain | Always 2001/3001 |
 
-If neither port connects, the app checks (3 s each, no data sent) whether the config ports 2010/2001 accept a connection, and says what to do:
+TLS (3010) and plain (3001) are tried **at the same time**, so a router that silently drops both costs one timeout (15 s away), not two; TLS still wins whenever it works. If neither port connects, the app checks (3 s each, in parallel, no data sent) whether the config ports 2010/2001 accept a connection, and says what to do:
 - **A config port answers:** *"The controller answers at ⟨host⟩ on port ⟨2010/2001⟩, but not on its command port 3010 or 3001 (⟨reason⟩). If this is your home's internet address, set your router to also forward port 3010…"*. This is the typical case of a router forwarding only some ports.
 - **Nothing answers:** *"Can't reach the controller at ⟨host⟩ on port 3010 or 3001 (⟨reason⟩). Check the address. From outside the home, your router must forward ports 2010 and 3010…"*.
 
@@ -261,7 +261,10 @@ App visible ──► Session loop ──► [TLS mode] ──► Host commands:
 App hidden ──► session cancelled, sockets closed, state Idle
 ```
 - **Only while visible.** Sessions run only while the app is visible (`ProcessLifecycleOwner`). Going to the background closes the sockets.
-- **Backoff:** retries wait 1 s, doubling to at most 30 s, and reset after a session reaches Connected. A retry tap or a network change wakes the wait early.
+- **Backoff:** retries wait 1 s, doubling to at most 30 s, and reset after a session reaches Connected.
+- **The last error stays on screen while retrying** (`Connecting.lastError`), with a *Retry now* button, until a session connects or the user changes something. An attempt over the internet can take 20 s, and the error state itself only lasts for the backoff pause, so otherwise the reason would flash by.
+- **Config port unreachable:** if the device-list port can't be opened at all (`ConfigPortUnreachableException`), loading stops at once instead of timing out once per object type, and the error says to forward that port (typically 2010).
+- **Home Wi-Fi without a home address (RemoteVantage):** if the remote address fails while on Wi-Fi and no home address is set, the error adds that many routers can't reach their own internet address from inside, so the home address should be entered too. A retry tap or a network change wakes the wait early.
 - **Login and certificate errors stop retrying.** The state becomes `Error(retrying = false)` and stays on screen, also after the app is reopened. Nothing retries it (not reopening, not tapping a control) until the user taps Retry, saves settings, or forgets certificates.
 - **Network:** the app follows the phone's *default* network.
   - If that network is lost, the session is closed at once.
@@ -389,7 +392,7 @@ It has buttons to reconnect and to open Settings.
 ## 6. Quality
 
 ### 6.1 Automated tests (`app/src/test`, run in CI before every release)
-49 JVM tests run the real clients over real sockets against scripted fake controllers:
+50 JVM tests run the real clients over real sockets against scripted fake controllers:
 - **Config client:**
   - login, missing or required credentials;
   - paging, malformed objects, element order;

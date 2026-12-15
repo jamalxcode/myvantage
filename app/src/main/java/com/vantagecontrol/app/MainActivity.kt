@@ -144,7 +144,8 @@ fun App(vm: VantageViewModel = viewModel()) {
     ) { pad ->
         Column(Modifier.padding(pad).consumeWindowInsets(pad).fillMaxSize()) {
             if (state is ConnState.Connecting) LinearProgressIndicator(Modifier.fillMaxWidth())
-            (state as? ConnState.Error)?.let { ErrorBanner(it, onRetry = { vm.connect(force = true) }, onSettings = { showSettings = true }) }
+            (state as? ConnState.Error ?: (state as? ConnState.Connecting)?.lastError?.let { ConnState.Error(it, retrying = true) })
+                ?.let { ErrorBanner(it, onRetry = { vm.connect(force = true) }, onSettings = { showSettings = true }) }
             if (tab == Tab.Console) {
                 ConsoleScreen(vm, connected)
             } else {

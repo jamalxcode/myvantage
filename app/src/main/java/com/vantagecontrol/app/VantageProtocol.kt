@@ -27,6 +27,8 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.SecureRandom
+import java.util.concurrent.CompletableFuture
+import kotlin.concurrent.thread
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
@@ -60,6 +62,12 @@ class LoginException(
  * certificates, so the app remembers the first one (trust on first use) and refuses a different
  * one: it could be someone intercepting the connection. Retrying won't help, so the session stops.
  */
+/**
+ * The config (device list) port couldn't be opened at all, as opposed to failing mid-request:
+ * retrying the other object types on it would only repeat the same timeout.
+ */
+class ConfigPortUnreachableException(msg: String, cause: Throwable?) : VantageException(msg, cause)
+
 class CertificateChangedException(host: String, port: Int) : VantageException(
     "The controller at $host:$port presented a different security certificate than before. " +
         "If the controller was replaced or reset, tap Forget certificates in Settings. " +
@@ -249,7 +257,16 @@ class ConfigClient(
     private fun ensureConnected() {
         if (closed) throw VantageException("Config connection is closed")
         if (socket != null) return
-        val sock = openSocket(s.host, s.configPort, s.useTls, s.connectTimeoutMs, s.pins)
+        val sock = try {
+            openSocket(s.host, s.configPort, s.useTls, s.connectTimeoutMs, s.pins)
+        } catch (e: CertificateChangedException) {
+            throw e
+        } catch (e: VantageException) {
+            throw ConfigPortUnreachableException(
+                "Connected, but the controller's device list on port ${s.configPort} doesn't answer " +
+                    "(${socketReason(e.cause ?: e)}). From outside the home, your router must also forward " +
+                    "port ${s.configPort} to the controller.", e)
+        }
         if (closed) { runCatching { sock.close() }; throw VantageException("Config connection is closed") }
         sock.soTimeout = readTimeoutMs
         socket = sock
@@ -331,6 +348,8 @@ class ConfigClient(
             } catch (e: LoginException) {
                 throw e
             } catch (e: CertificateChangedException) {
+                throw e
+            } catch (e: ConfigPortUnreachableException) {
                 throw e
             } catch (e: Exception) {
                 // One misbehaving controller shouldn't lose the others' objects.
@@ -634,19 +653,33 @@ fun detectTls(
     plainPort: Int = 3001,
     configPorts: List<Int> = listOf(2010, 2001),
 ): Boolean {
+    // Both ports are tried at once, so a router that silently drops them costs one timeout, not two.
+    // TLS still wins whenever it works; the plain attempt only opens and closes a connection.
+    val plain = inThread { openSocket(host, plainPort, tls = false, timeoutMs = timeoutMs) }
+    fun dropPlain() { plain.thenAccept { r -> r.getOrNull()?.let { s -> runCatching { s.close() } } } }
     val tlsError = try {
         openSocket(host, tlsPort, tls = true, timeoutMs = timeoutMs, pins = pins).close()
+        dropPlain()
         return true
     } catch (e: CertificateChangedException) {
+        dropPlain()
         throw e // never fall back to plain text because a certificate looks wrong
     } catch (e: Throwable) { e }
-    val plainError = try {
-        openSocket(host, plainPort, tls = false, timeoutMs = timeoutMs).close()
-        return false
-    } catch (e: Throwable) { e }
+    val plainResult = plain.get()
+    plainResult.getOrNull()?.let { runCatching { it.close() }; return false }
+    val plainError = plainResult.exceptionOrNull() ?: VantageException("No answer on port $plainPort")
     // Neither port worked. Port 3010 refusing but 3001 failing differently is still "unreachable".
     val reason = (plainError.cause ?: plainError).let { socketReason(it) }
-    throw VantageException(unreachableMessage(host, tlsPort, plainPort, reason, configPorts.filter { portAnswers(host, it) }), tlsError)
+    val open = configPorts.map { p -> inThread { portAnswers(host, p) } }.zip(configPorts)
+        .filter { (f, _) -> f.get().getOrDefault(false) }.map { it.second }
+    throw VantageException(unreachableMessage(host, tlsPort, plainPort, reason, open), tlsError)
+}
+
+/** Runs a blocking network call on its own thread (not a shared pool, which may have one thread). */
+private fun <T> inThread(block: () -> T): CompletableFuture<Result<T>> {
+    val f = CompletableFuture<Result<T>>()
+    thread(isDaemon = true, name = "vantage-probe") { f.complete(runCatching(block)) }
+    return f
 }
 
 /** True if something accepts a TCP connection on [port] within 3 s (no data is sent). */
