@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- RemoteVantage: green tile, so it's easy to tell apart from MyVantage (blue). -->
+    <!-- RemoteVantage: background behind the photo icon (MyVantage is blue). -->
     <color name="ic_launcher_background">#1E5F3A</color>
 </resources>

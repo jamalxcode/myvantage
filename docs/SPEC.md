@@ -366,7 +366,7 @@ It has buttons to reconnect and to open Settings.
 **Host input** accepts `192.168.1.2`, `host:port`, `https://host/…` and `[IPv6]:port`, and keeps only the host.
 
 **Launch and theme**
-- Launcher: an adaptive icon (house with a lit bulb, monochrome layer for themed icons), named **MyVantage** (blue) or **RemoteVantage** (green). Inside the app, the top bar and the Settings screen show **MyVantage** or **Remote MyVantage** (`app_title`), so it's always clear which one is open.
+- Launcher: an adaptive icon made from a photo (`mipmap-*/ic_launcher_foreground.png`, same for both flavors, no monochrome layer), named **MyVantage** or **RemoteVantage**. Inside the app, the top bar and the Settings screen show **MyVantage** or **Remote MyVantage** (`app_title`), so it's always clear which one is open.
 - The launch window follows light or dark mode.
 
 ---

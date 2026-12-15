@@ -9,7 +9,7 @@ Two native Android apps for controlling a **Vantage InFusion** system directly, 
 | **MyVantage** | Control at home, on the same network as the controller | **[VantageControl.apk](https://github.com/jamalxcode/myvantage/releases/latest/download/VantageControl.apk)** |
 | **RemoteVantage** | Control from anywhere: directly at home, over the internet when away | **[remotevantage.apk](https://github.com/jamalxcode/myvantage/releases/latest/download/remotevantage.apk)** |
 
-The two apps install side by side (RemoteVantage has a green icon).
+The two apps install side by side; both use the same photo icon.
 
 All versions are on the [releases page](https://github.com/jamalxcode/myvantage/releases). Every push to `main` builds and publishes a new release automatically.
 
@@ -59,7 +59,7 @@ Needs Android 8.0 (API 26) or newer.
 
 - **Home or away, automatically.** On Wi-Fi it tries the controller's home address first; if that doesn't answer (or you're on someone else's Wi-Fi) it uses the remote address. On mobile data it goes straight to the remote address. The top bar says *Connected at home* or *Connected remotely*.
 - **Encrypted when possible.** Auto tries the encrypted ports first and falls back to unencrypted only if they don't answer; the top bar then says *unencrypted*.
-- **Easy to tell apart:** the home screen icon is green and named RemoteVantage, and inside the app the title reads **Remote MyVantage** (MyVantage just says MyVantage).
+- **Easy to tell apart:** on the home screen it is named RemoteVantage (same photo icon as MyVantage), and inside the app the title reads **Remote MyVantage** (MyVantage just says MyVantage).
 - **Tuned for mobile data:** longer timeouts, and keepalives every 30 s so the carrier doesn't drop the connection.
 - You type the remote address in Settings once; it is stored encrypted on the phone and is not built into the app or kept in this repo.
 - No logout needed: leaving the app closes the connection, and the controller keeps no session. The stored password is encrypted with a key in the phone's Keystore; anyone who can use the unlocked phone can still open the app, so use a screen lock, and if the phone is lost, change the controller password.
