@@ -10,3 +10,4 @@ local.properties
 captures/
 .kotlin/
 tools/*.pem
+__pycache__/
