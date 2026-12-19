@@ -237,12 +237,14 @@ class EquinoxLinkTest {
         val got = Collections.synchronizedList(mutableListOf<String>())
         FakeController { c ->
             val inp = c.socket.getInputStream()
+            /** Waits for the phone's reply to our Client call [method], answering its own commands meanwhile. */
             fun replyTo(method: String): BusMessage {
                 while (true) {
                     val e = inp.envelope() ?: throw java.io.EOFException()
                     got += e
                     val m = EquinoxProtocol.parse(e) ?: continue
                     if (m.isReply && m.iface == "1" && m.method == method) return m
+                    if (!m.isReply && m.seq != null) c.send(EquinoxProtocol.reply(m, result = if (m.iface == "Load") 0 else -1))
                 }
             }
             c.send("<0:0-0:1.1(${EquinoxProtocol.bytesArg(CHALLENGE)})>")
