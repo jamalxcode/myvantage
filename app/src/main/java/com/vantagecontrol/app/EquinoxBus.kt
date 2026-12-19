@@ -333,7 +333,7 @@ class EquinoxLink(
         }
         // Some controllers may wait for the device to announce itself before calling find(): if nothing
         // arrives soon, announce once (the same alerts the Equinox app sends from found()).
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             delay(3_000)
             if (!announced && isOpen) { log("Equinox: controller quiet; announcing this device"); announce() }
         }
@@ -356,11 +356,12 @@ class EquinoxLink(
         }
     }
 
-    private fun announce() {
+    /** Never ends the session: a failed write here shows up as a closed link anyway. */
+    private fun announce() = runCatching {
         announced = true
         write(EquinoxProtocol.alert(0, EquinoxProtocol.SYSTEM_IFACE, "0", listOf("$serial"))) // sendSerialNumber
         write(EquinoxProtocol.alert(0, EquinoxProtocol.SYSTEM_IFACE, "1", listOf("$serial"))) // found
-    }
+    }.onFailure { log("! Equinox: couldn't announce: ${it.message}") }
 
     /** Reads one "<...>" envelope; a '>' preceded by '\' is part of the message. */
     private fun readEnvelope(input: InputStream): String {
@@ -413,7 +414,7 @@ class EquinoxLink(
             "find" -> {
                 write(EquinoxProtocol.reply(m))
                 // The Equinox app answers after a random delay (up to 2 s) so many devices don't collide.
-                scope.launch { delay((100L..1_500L).random()); announce() }
+                scope.launch(Dispatchers.IO) { delay((100L..1_500L).random()); announce() }
             }
             "challenge" -> {
                 val c = m.args.firstOrNull()?.let { EquinoxProtocol.parseBytes(it) }
@@ -471,7 +472,7 @@ class EquinoxLink(
         val d = CompletableDeferred<BusMessage>()
         pending[s] = d
         write(EquinoxProtocol.command(0, s, EquinoxProtocol.SYSTEM_IFACE, "7", listOf("1")))
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             val r = withTimeoutOrNull(replyTimeoutMs) { runCatching { d.await() }.getOrNull() }
             pending.remove(s)
             log(if (r == null) "Equinox: no reply to the license request" else "Equinox: license request answered ${r.result}")

@@ -85,6 +85,7 @@
 50. **When the vendor's app works and yours doesn't, find out which door it uses.** The "router can't be changed" dead end was really "the router forwards a different port": the vendor's install guide named it (41101), and the vendor's own app showed how to talk through it.
 51. **A Qt app carries its protocol in plain sight.** Exported C++ symbols, moc class info (`IID_1 = Client`, `MID_1 = challenge(...)`) and `MethodID` enums gave interface and method numbers directly; only framing and the passcode handshake needed reading the machine code.
 52. **Translate, don't fork.** Making the new link accept the same host commands as the old one kept every screen, retry and optimistic update working unchanged.
+53. **Tests on Dispatchers.IO hide main-thread network calls.** The session's scope runs on the main thread on a phone; a `scope.launch` that wrote to the socket crashed with NetworkOnMainThreadException on the first real try. Every coroutine that touches a socket names `Dispatchers.IO`.
 
 ## Next time / ideas
 
