@@ -431,3 +431,8 @@ The owner sent the Equinox app (1.6.13). Its native library was disassembled to 
 **Tested** against a simulated Equinox controller: sign-in, wrong passcode, a controller that waits for the phone to announce itself, a silent controller, commands and replies. The real controller hasn't been tried yet; every bus message shows in the Console tab.
 
 **Licensing:** the controller sees the phone as one more Equinox device, which needs its own license. The app requests one the normal way and doesn't reuse another device's identity.
+
+### 24a. First tries
+
+- v1.0.30: *NetworkOnMainThreadException*. The self-announcement after 3 s of silence ran on the session's (main-thread) scope. Fixed in v1.0.31.
+- v1.0.31: connected to 41101, but no sign-in within 25 s. No Console log was available, so v1.0.32 follows the Equinox app more closely: interface lookups right after connecting (which the Equinox app sends first), announcing after 1 s, and going ahead without sign-in when the controller answers but never sends a passcode challenge.

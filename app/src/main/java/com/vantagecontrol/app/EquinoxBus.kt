@@ -81,6 +81,9 @@ object EquinoxProtocol {
 
     fun bytesArg(b: ByteArray) = "[" + toHex(b) + "]"
 
+    /** Text arguments are byte arrays with a terminating zero (CommandWriter::write_byte_array for QString). */
+    fun stringArg(s: String) = "[" + toHex(s.toByteArray(Charsets.ISO_8859_1)) + "00]"
+
     /** "[0A1B]" -> bytes, or null if it isn't a byte array. */
     fun parseBytes(arg: String): ByteArray? {
         val t = arg.trim()
@@ -273,6 +276,8 @@ class EquinoxLink(
     private val readTimeoutMs: Int = 180_000,
     private val replyTimeoutMs: Long = 15_000,
     private val signInTimeoutMs: Long = 25_000,
+    /** How long to wait for the controller to start the passcode sign-in before going on without it. */
+    private val quietSignInMs: Long = 8_000,
     /** A load to read as a keepalive (any reply proves the link works); null: judge by received data. */
     private val keepaliveVid: () -> Int? = { null },
     private val port: Int = EquinoxProtocol.PORT,
@@ -296,6 +301,12 @@ class EquinoxLink(
     @Volatile var busId = 0
         private set
     private val signedIn = CompletableDeferred<Unit>()
+    /** The controller sent a passcode challenge: sign-in is in progress, wait for it to finish. */
+    @Volatile private var challenged = false
+    /** Anything at all came from the controller (a reply, a call, an alert). */
+    @Volatile private var heardAnything = false
+    /** Interface ids the controller reported for "Load", "Blind", ... (interface lookup). */
+    private val ifaceIds = ConcurrentHashMap<String, Long>()
     @Volatile private var announced = false
     @Volatile private var authResult: Int? = null
 
@@ -331,11 +342,27 @@ class EquinoxLink(
             pending.values.forEach { it.completeExceptionally(cause) }
             runCatching { sock.close() }
         }
+        // Like the Equinox app on connect (VEthernetBusStatusClient::onConnected): look up the interface
+        // ids. This also gets a quiet controller talking, and tells us whether it answers at all.
+        lookupInterfaces()
         // Some controllers may wait for the device to announce itself before calling find(): if nothing
         // arrives soon, announce once (the same alerts the Equinox app sends from found()).
         scope.launch(Dispatchers.IO) {
-            delay(3_000)
-            if (!announced && isOpen) { log("Equinox: controller quiet; announcing this device"); announce() }
+            delay(1_000)
+            if (!announced && isOpen) { log("Equinox: announcing this device"); announce() }
+        }
+        // A controller that answers but never asks for the passcode doesn't use sign-in on this port:
+        // carry on after a short wait instead of failing. Only total silence is an error.
+        val gotSignIn = withTimeoutOrNull(quietSignInMs) {
+            while (!challenged && !signedIn.isCompleted) delay(100)
+            true
+        } ?: false
+        if (!gotSignIn && !signedIn.isCompleted) {
+            if (!heardAnything) throw VantageException(
+                "Connected to the Equinox port ($port), but the controller sent nothing back. The router may " +
+                    "forward this port to a different device, or the controller may not accept Equinox connections.")
+            log("Equinox: the controller answers but didn't ask for a passcode; sending commands without sign-in")
+            return
         }
         val done = withTimeoutOrNull(signInTimeoutMs) {
             try {
@@ -393,6 +420,7 @@ class EquinoxLink(
     }
 
     private fun onMessage(m: BusMessage) {
+        heardAnything = true
         if (m.isReply) {
             m.seq?.let { pending.remove(it)?.complete(m) }
             return
@@ -417,6 +445,7 @@ class EquinoxLink(
                 scope.launch(Dispatchers.IO) { delay((100L..1_500L).random()); announce() }
             }
             "challenge" -> {
+                challenged = true
                 val c = m.args.firstOrNull()?.let { EquinoxProtocol.parseBytes(it) }
                 if (c == null || c.size != 20) {
                     log("! Equinox: unexpected challenge ${m.args}")
@@ -479,6 +508,30 @@ class EquinoxLink(
         }
     }
 
+    /**
+     * Asks the controller for the numeric ids of the interfaces the app uses (system interface 0,
+     * method 6, with the name as text, as VEthernetBusStatusClient does). The id is taken from the
+     * reply's result (or its extra field) when positive; until then commands use the name.
+     */
+    private fun lookupInterfaces() {
+        for (name in listOf("Load", "Blind", "Task", "Thermostat")) {
+            val s = nextSeq()
+            val d = CompletableDeferred<BusMessage>()
+            pending[s] = d
+            runCatching { write(EquinoxProtocol.command(0, s, EquinoxProtocol.SYSTEM_IFACE, "6", listOf(EquinoxProtocol.stringArg(name)))) }
+                .onFailure { pending.remove(s); return }
+            scope.launch(Dispatchers.IO) {
+                val r = withTimeoutOrNull(replyTimeoutMs) { runCatching { d.await() }.getOrNull() }
+                pending.remove(s)
+                if (r == null) { log("Equinox: no answer to the $name lookup"); return@launch }
+                val id = EquinoxProtocol.resultCode(r)?.takeIf { it > 0 }
+                    ?: r.result?.substringAfter(':', "")?.trim()?.toLongOrNull()?.takeIf { it > 0 }
+                if (id != null) { ifaceIds[name] = id; log("Equinox: interface $name = $id") }
+                else log("Equinox: $name lookup answered ${r.result}; using the name")
+            }
+        }
+    }
+
     private fun nextSeq(): Long = (seq.getAndIncrement() and 0x7fffffff).toLong()
 
     /** Sends one bus command and waits for its reply. */
@@ -517,7 +570,16 @@ class EquinoxLink(
             }
         }
         val tr = translateHostCommand(line) ?: return "R:ERROR:8 Not available over the Equinox connection"
-        val r = busy.withLock { call(tr.dest, tr.iface, tr.method, tr.args, wait) }
+        val byId = ifaceIds[tr.iface]?.toString()
+        var r = busy.withLock { call(tr.dest, byId ?: tr.iface, tr.method, tr.args, wait) }
+        // Refused by number: try the name once (and the other way round), then keep whichever worked.
+        if ((EquinoxProtocol.resultCode(r) ?: 0) < 0 && r.args.isEmpty()) {
+            val other = if (byId != null) tr.iface else null
+            if (other != null) {
+                val r2 = busy.withLock { call(tr.dest, other, tr.method, tr.args, wait) }
+                if ((EquinoxProtocol.resultCode(r2) ?: 0) >= 0) { ifaceIds.remove(tr.iface); r = r2 }
+            }
+        }
         val code = EquinoxProtocol.resultCode(r)
         // Getters: the value is the first out-argument if there is one, else the result itself.
         val raw = r.args.firstOrNull()?.takeIf { it.isNotEmpty() } ?: r.result?.substringBefore(':')

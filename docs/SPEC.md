@@ -269,7 +269,11 @@ The official Equinox app (`com.vantage.EquinoxApp2` 1.6.13) controls the house o
 | `1.12` licenseStatus(a,b) | logged; `a = 0` is reported as "no license" |
 | `1.4` getInfo, `1.5` getSerialNumber, `1.10` getObjectType, `1.9` ping, others | `1,6,13`; the serial; `"EqUX"`; plain acknowledgements |
 
-The serial is a random number made once per installation and kept, because the controller licenses Equinox devices per serial. Sign-in must finish within 25 s.
+On connect the phone first looks up the interface ids, as the Equinox app's status client does: `<0:0-SEQ:0.6([4C6F616400])>` for "Load" (text is hex with a trailing `00`), and the same for Blind, Task and Thermostat. A positive result (or extra field) is taken as the interface id and used for commands; otherwise commands use the name, and a refused numbered call is retried by name once. It announces itself after 1 s if the controller hasn't called `find()`.
+
+If no challenge arrives within 8 s, the controller is taken not to use sign-in on this port and commands are sent anyway, provided it has answered anything at all; total silence is an error. Once a challenge arrives, sign-in must finish within 25 s.
+
+The serial is a random number made once per installation and kept, because the controller licenses Equinox devices per serial.
 
 **Control.** Host commands are translated (`translateHostCommand`):
 

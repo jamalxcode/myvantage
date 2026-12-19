@@ -108,16 +108,20 @@ class EquinoxLinkTest {
             var m: BusMessage
             do { val e = next(); received += e; m = EquinoxProtocol.parse(e)!! } while (!(m.seq == null && m.iface == "0" && m.method == "1"))
         }
-        if (startWithFind) {
-            c.send("<0:0-1:1.3()>")
-            received += next() // reply to find
+        /** Next message that is a reply to our call [method] on the Client interface (skips lookups, alerts). */
+        fun replyTo(method: String): BusMessage {
+            while (true) {
+                val m = EquinoxProtocol.parse(next().also { received += it }) ?: continue
+                if (m.isReply && m.iface == "1" && m.method == method) return m
+            }
         }
+        if (startWithFind) c.send("<0:0-1:1.3()>")
         expectAnnounce()
         c.send("<0:0-2:1.1(${EquinoxProtocol.bytesArg(CHALLENGE)})>")
-        val ans = EquinoxProtocol.parse(next().also { received += it })!!
+        val ans = replyTo("1")
         val ok = EquinoxProtocol.parseBytes(ans.args[0])!!.contentEquals(EquinoxProtocol.challengeResponse(CHALLENGE, passcode))
         c.send("<0:0-3:1.11(${if (ok) 0 else 1})>")
-        received += next()
+        replyTo("11")
         if (!ok) { Thread.sleep(200); c.socket.close(); return@FakeController }
         c.send("<0:0-4:1.7(17)>")
         while (true) {
@@ -127,6 +131,7 @@ class EquinoxLinkTest {
             if (m.isReply) continue
             when {
                 m.iface == "0" && m.method == "7" -> { c.send(EquinoxProtocol.reply(m)); c.send("<0:0-5:1.12(1,1)>") }
+                m.iface == "0" && m.method == "6" -> c.send(EquinoxProtocol.reply(m, result = -1)) // lookups: unknown
                 m.iface == "Load" && m.method == "0" -> c.send(EquinoxProtocol.reply(m))
                 m.iface == "Load" && m.method == "3221225473" -> c.send(EquinoxProtocol.reply(m, listOf("42500")))
                 m.iface == "Blind" -> c.send(EquinoxProtocol.reply(m, result = if (m.dest == 666L) -7 else 0))
@@ -137,7 +142,8 @@ class EquinoxLinkTest {
     }
 
     private fun link(port: Int, passcode: String, log: MutableList<String> = Collections.synchronizedList(mutableListOf())) =
-        EquinoxLink("127.0.0.1", passcode, 4242, scope, { log += it }, port = port, signInTimeoutMs = 8_000, replyTimeoutMs = 3_000)
+        EquinoxLink("127.0.0.1", passcode, 4242, scope, { log += it }, port = port, signInTimeoutMs = 8_000,
+            replyTimeoutMs = 3_000, quietSignInMs = 6_000)
 
     @Test fun signsInAndControls() = runBlocking {
         val got = Collections.synchronizedList(mutableListOf<String>())
@@ -188,16 +194,52 @@ class EquinoxLinkTest {
         }
     }
 
+    /** A controller that answers lookups and commands but never asks for a passcode. */
+    @Test fun worksWithoutSignIn() = runBlocking {
+        val got = Collections.synchronizedList(mutableListOf<String>())
+        FakeController { c ->
+            val inp = c.socket.getInputStream()
+            while (true) {
+                val e = inp.envelope() ?: break
+                got += e
+                val m = EquinoxProtocol.parse(e) ?: continue
+                if (m.isReply || m.seq == null) continue
+                when {
+                    m.iface == "0" && m.method == "6" ->
+                        c.send(EquinoxProtocol.reply(m, result = if (m.args[0] == EquinoxProtocol.stringArg("Load")) 55 else -1))
+                    m.iface == "55" -> c.send(EquinoxProtocol.reply(m))
+                    else -> c.send(EquinoxProtocol.reply(m, result = -2))
+                }
+            }
+        }.use { fc ->
+            val logs = Collections.synchronizedList(mutableListOf<String>())
+            val l = EquinoxLink("127.0.0.1", "", 4242, scope, { logs += it }, port = fc.port, quietSignInMs = 2_000, replyTimeoutMs = 3_000)
+            l.connect()
+            assertTrue(got.any { it.contains(":0.6(" + EquinoxProtocol.stringArg("Load") + ")") })
+            assertTrue(logs.any { it.contains("without sign-in") })
+            // Load was looked up as id 55: commands go by number.
+            assertEquals("R:LOAD 12 25.0", l.send("LOAD 12 25.0"))
+            assertTrue(got.any { Regex("<0:12-\\d+:55\\.0\\(25000\\)>").matches(it) })
+            // Blind wasn't found: by name, and this controller refuses it.
+            assertTrue(l.send("INVOKE 7 Blind.Open").startsWith("R:ERROR"))
+            l.close()
+        }
+    }
+
+    @Test fun stringArgsEndWithZero() {
+        assertEquals("[4C6F616400]", EquinoxProtocol.stringArg("Load"))
+    }
+
     @Test fun silentControllerTimesOut() = runBlocking {
         FakeController { c -> while (c.socket.getInputStream().read() >= 0) { /* never answers */ } }.use { fc ->
-            val l = EquinoxLink("127.0.0.1", "1234", 4242, scope, {}, port = fc.port, signInTimeoutMs = 4_500)
+            val l = EquinoxLink("127.0.0.1", "1234", 4242, scope, {}, port = fc.port, signInTimeoutMs = 4_500, quietSignInMs = 2_000)
             try {
                 l.connect()
                 fail("expected a timeout")
             } catch (e: LoginException) {
                 fail("not a login problem")
             } catch (e: VantageException) {
-                assertTrue(e.message!!.contains("didn't finish signing"))
+                assertTrue(e.message!!.contains("sent nothing back"))
             } finally {
                 l.close()
             }
