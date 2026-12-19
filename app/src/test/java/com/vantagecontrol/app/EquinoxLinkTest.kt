@@ -150,7 +150,8 @@ class EquinoxLinkTest {
         controller("1234", got).use { fc ->
             val l = link(fc.port, "1234")
             l.connect()
-            assertEquals(17, l.busId)
+            run { val until = System.currentTimeMillis() + 3_000; while (l.busId != 17 && System.currentTimeMillis() < until) Thread.sleep(50) }
+            assertEquals(17, l.busId) // sign-in finishes on acceptance; setId may follow
             // Announced with the serial number, and asked for a license after getting an id.
             assertTrue(got.any { it == "<0:0:0.1(4242)>" })
             Thread.sleep(300)
@@ -174,7 +175,8 @@ class EquinoxLinkTest {
         controller("1234", got, startWithFind = false).use { fc ->
             val l = link(fc.port, "1234")
             l.connect()
-            assertEquals(17, l.busId)
+            run { val until = System.currentTimeMillis() + 3_000; while (l.busId != 17 && System.currentTimeMillis() < until) Thread.sleep(50) }
+            assertEquals(17, l.busId) // sign-in finishes on acceptance; setId may follow
             assertTrue(got.any { it == "<0:0:0.0(4242)>" })
             l.close()
         }
