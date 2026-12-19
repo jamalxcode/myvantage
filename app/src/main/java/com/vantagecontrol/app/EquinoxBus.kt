@@ -425,13 +425,23 @@ class EquinoxLink(
             m.seq?.let { pending.remove(it)?.complete(m) }
             return
         }
-        if (m.seq == null) { _events.tryEmit("EQ alert ${m.iface}.${m.method}(${m.args.joinToString(",")})"); return }
-        if (m.iface == EquinoxProtocol.CLIENT_IFACE || m.iface.equals("Client", ignoreCase = true)) onClientCall(m)
+        val forClient = m.iface == EquinoxProtocol.CLIENT_IFACE || m.iface.equals("Client", ignoreCase = true)
+        if (m.seq == null) {
+            // The controller sends some Client calls as one-way alerts (seen: authenticationResult). Handle
+            // them the same way, just without a reply.
+            if (forClient) onClientCall(m, oneWay = true)
+            else _events.tryEmit("EQ alert ${m.iface}.${m.method}(${m.args.joinToString(",")})")
+            return
+        }
+        if (forClient) onClientCall(m)
         else write(EquinoxProtocol.reply(m, result = -1)) // a call for an interface this app doesn't have
     }
 
     /** The controller calling this phone's "Client" interface (VEthernetBusClient's MID_0..MID_12). */
-    private fun onClientCall(m: BusMessage) {
+    private fun onClientCall(m: BusMessage, oneWay: Boolean = false) {
+        // Replies only to two-way calls; out-arguments keep the '&' the controller marked them with.
+        fun write(line: String) { if (!oneWay) this.write(line) }
+        fun out(i: Int, v: String) = if (m.args.getOrNull(i)?.trim()?.startsWith("&") == true) "&$v" else v
         val name = when (m.method) {
             "0" -> "assign"; "1" -> "challenge"; "2" -> "configure"; "3" -> "find"; "4" -> "getInfo"
             "5" -> "getSerialNumber"; "6" -> "setEncryptionLevel"; "7" -> "setId"; "8" -> "timeChanged"
@@ -465,14 +475,18 @@ class EquinoxLink(
                     else -> "! Equinox: passcode refused (code $r)"
                 })
                 if (r != 0 && r != 4) signedIn.completeExceptionally(LoginException())
-                else if (busId != 0) signedIn.complete(Unit)
+                else {
+                    // Accepted: that's enough. Remote phones may never be given a bus id (setId).
+                    requestLicenseOnce()
+                    signedIn.complete(Unit)
+                }
             }
             "setId" -> {
                 busId = m.args.firstOrNull()?.toIntOrNull() ?: 0
                 write(EquinoxProtocol.reply(m))
                 log("Equinox: bus id $busId")
                 if (busId != 0) {
-                    requestLicense()
+                    requestLicenseOnce()
                     // Without a challenge the controller doesn't use passcodes: being given an id is enough.
                     if (authResult == null || authResult == 0 || authResult == 4) signedIn.complete(Unit)
                 }
@@ -485,16 +499,19 @@ class EquinoxLink(
             }
             "getSerialNumber" -> write(EquinoxProtocol.reply(m, result = serial.toLong()))
             // getInfo(int&, int&, int&): the app's version, as the Equinox app reports its own.
-            "getInfo" -> write(EquinoxProtocol.reply(m, listOf("1", "6", "13")))
+            "getInfo" -> write(EquinoxProtocol.reply(m, listOf(out(0, "1"), out(1, "6"), out(2, "13"))))
             // getObjectType(QByteArray&, int): "EqUX" plus a terminating zero when the buffer has room.
             "getObjectType" -> {
                 val n = m.args.getOrNull(1)?.toIntOrNull() ?: 5
-                if (n >= 5) write(EquinoxProtocol.reply(m, listOf(EquinoxProtocol.bytesArg("EqUX".toByteArray() + 0.toByte()), "$n")))
+                if (n >= 5) write(EquinoxProtocol.reply(m, listOf(out(0, EquinoxProtocol.bytesArg("EqUX".toByteArray() + 0.toByte())), "$n")))
                 else write(EquinoxProtocol.reply(m, result = -1))
             }
             else -> write(EquinoxProtocol.reply(m)) // assign, configure, setEncryptionLevel, timeChanged, ping: acknowledge
         }
     }
+
+    @Volatile private var licenseRequested = false
+    private fun requestLicenseOnce() { if (!licenseRequested) { licenseRequested = true; requestLicense() } }
 
     private fun requestLicense() {
         val s = nextSeq()

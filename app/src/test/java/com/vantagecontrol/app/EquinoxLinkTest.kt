@@ -226,6 +226,49 @@ class EquinoxLinkTest {
         }
     }
 
+    /**
+     * The sequence seen from the owner's real controller (v1.0.32 Console): challenge with sequence 0,
+     * authenticationResult as a one-way alert, then getSerialNumber and getInfo with &-marked out-args,
+     * and never a setId.
+     */
+    @Test fun realControllerSequence() = runBlocking {
+        val got = Collections.synchronizedList(mutableListOf<String>())
+        FakeController { c ->
+            val inp = c.socket.getInputStream()
+            fun replyTo(method: String): BusMessage {
+                while (true) {
+                    val e = inp.envelope() ?: throw java.io.EOFException()
+                    got += e
+                    val m = EquinoxProtocol.parse(e) ?: continue
+                    if (m.isReply && m.iface == "1" && m.method == method) return m
+                }
+            }
+            c.send("<0:0-0:1.1(${EquinoxProtocol.bytesArg(CHALLENGE)})>")
+            val ans = replyTo("1")
+            val ok = EquinoxProtocol.parseBytes(ans.args[0])!!.contentEquals(EquinoxProtocol.challengeResponse(CHALLENGE, "1234"))
+            c.send("<0:0:1.11(${if (ok) 0 else 1})>")
+            c.send("<0:0-1:1.5()>"); replyTo("5")
+            c.send("<0:0-2:1.4(&0,&0,&0)>"); replyTo("4")
+            while (true) {
+                val e = inp.envelope() ?: break
+                got += e
+                val m = EquinoxProtocol.parse(e) ?: continue
+                if (m.isReply || m.seq == null) continue
+                c.send(EquinoxProtocol.reply(m, result = if (m.iface == "Load") 0 else -1))
+            }
+        }.use { fc ->
+            val l = link(fc.port, "1234")
+            l.connect()
+            assertEquals("R:LOAD 5 100.0", l.send("LOAD 5 100.0"))
+            assertTrue(got.any { it == "<0:0-1:1.5()=4242>" })
+            assertTrue(got.any { it == "<0:0-2:1.4(&1,&6,&13)=0>" })
+            assertTrue(got.none { it.startsWith("<0:0:1.11") }) // no reply to a one-way alert
+            Thread.sleep(200)
+            assertTrue(got.any { Regex("<0:0-\\d+:0\\.7\\(1\\)>").matches(it) }) // license asked for after acceptance
+            l.close()
+        }
+    }
+
     @Test fun stringArgsEndWithZero() {
         assertEquals("[4C6F616400]", EquinoxProtocol.stringArg("Load"))
     }

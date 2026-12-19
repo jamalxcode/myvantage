@@ -264,8 +264,8 @@ The official Equinox app (`com.vantage.EquinoxApp2` 1.6.13) controls the house o
 |---|---|
 | `1.3` find() | reply, then after 0.1–1.5 s the alert `<0:0:0.1(SERIAL)>` (also `0.0(SERIAL)`). If the controller sends nothing within 3 s, the phone announces itself anyway. |
 | `1.1` challenge(bytes[20]) | `HMAC-SHA1(passcode, AES-128-CBC-decrypt(first 16 bytes))`, 20 bytes. AES key: the passcode's first 16 bytes, zero padded; IV `140CF8B6F5877D677619D6795346B755`. |
-| `1.11` authenticationResult(r) | 0 accepted, 4 no passcode configured, anything else refused (→ login error, no retry) |
-| `1.7` setId(id) | reply; the phone then requests a license: `<0:0-SEQ:0.7(1)>` |
+| `1.11` authenticationResult(r) | 0 accepted, 4 no passcode configured, anything else refused (→ login error, no retry). The real controller sends it as a one-way alert `<0:0:1.11(0)>`; acceptance completes sign-in and the phone requests its license. |
+| `1.7` setId(id) | reply; also triggers the license request `<0:0-SEQ:0.7(1)>` if not sent yet. Not sent to remote phones in practice. |
 | `1.12` licenseStatus(a,b) | logged; `a = 0` is reported as "no license" |
 | `1.4` getInfo, `1.5` getSerialNumber, `1.10` getObjectType, `1.9` ping, others | `1,6,13`; the serial; `"EqUX"`; plain acknowledgements |
 
