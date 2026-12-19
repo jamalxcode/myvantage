@@ -226,6 +226,8 @@ class ConfigClientTest {
         }
     }
 
+    private val peerOpens = java.util.concurrent.atomic.AtomicInteger()
+
     @Test fun failingPeerControllerKeepsTheOthersObjects() = runBlocking {
         FakeController { c ->
             while (true) {
@@ -236,8 +238,11 @@ class ConfigClientTest {
                     line.startsWith("<ILogin>") -> c.send("<ILogin><Login><return>true</return></Login></ILogin>\n")
                     line.contains("<GetSysInfo>") -> c.send(sysInfo("<App>2</App>"))
                     // Controller 2 misbehaves: no filter handle.
-                    line.contains("<OpenFilter>") -> c.send(if (peer) "<IConfiguration><OpenFilter><return></return></OpenFilter></IConfiguration>\n"
-                        else "<IConfiguration><OpenFilter><return>7</return></OpenFilter></IConfiguration>\n")
+                    line.contains("<OpenFilter>") -> {
+                        if (peer) peerOpens.incrementAndGet()
+                        c.send(if (peer) "<IConfiguration><OpenFilter><return></return></OpenFilter></IConfiguration>\n"
+                            else "<IConfiguration><OpenFilter><return>7</return></OpenFilter></IConfiguration>\n")
+                    }
                     line.contains("<GetFilterResults>") -> c.send(if (getFilterLines.size == 0)
                         "<IConfiguration><GetFilterResults><return><Object VID=\"10\"><Load VID=\"10\"><Name>L10</Name></Load></Object></return></GetFilterResults></IConfiguration>\n"
                         else "<IConfiguration><GetFilterResults><return></return></GetFilterResults></IConfiguration>\n").also { getFilterLines += line; page++ }
@@ -247,6 +252,10 @@ class ConfigClientTest {
         }.use { fake ->
             ConfigClient(settings(fake.port)).use { cfg ->
                 assertEquals(listOf(10), cfg.fetchObjects(listOf("Load")).map { it.vid })
+                // The failed controller isn't asked again for the next object type.
+                peerOpens.set(0)
+                cfg.fetchObjects(listOf("Task"))
+                assertEquals(0, peerOpens.get())
             }
         }
     }
@@ -286,12 +295,14 @@ class ConfigClientTest {
         }
     }
 
-    @Test fun sysInfoHangUpIsLoginRequiredWithoutCredentials() = runBlocking {
+    @Test fun sysInfoHangUpWithoutCredentialsIsRetriedNotABadLogin() = runBlocking {
+        // The command port already showed no login is needed; a hang-up here (e.g. no free connection)
+        // must not stop the app with "requires a username and password".
         FakeController { c -> c.readLine(); c.socket.close() }.use { fake ->
-            try {
+            val e = runCatching {
                 ConfigClient(settings(fake.port, user = "", pass = "")).use { it.fetchObjects(listOf("Load")) }
-                fail("expected LoginException")
-            } catch (e: LoginException) { /* ok */ }
+            }.exceptionOrNull()
+            assertTrue("$e", e is VantageException && e !is LoginException)
         }
     }
 

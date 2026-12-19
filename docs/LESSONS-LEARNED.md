@@ -81,6 +81,8 @@
 47. **"No reply in time" isn't "dead".** On a slow link replies queue behind each other; judging liveness by one reply killed a healthy connection. Any byte received is proof of life.
 48. **Every connection a phone abandons is still open on the server.** A flapping network strands one per blip; with a connection limit that locks the app out. Debounce reconnects, and explain the lockout rather than show "Socket closed".
 49. **A fault-injecting simulator finds what reading code doesn't.** The 8 s-latency and network-flapping bugs only showed up under injected faults.
+50. **Cancelling a coroutine blocked in socket IO doesn't throw CancellationException.** Closing the socket turns into an ordinary IOException, which the error handlers then treat as a real failure of the current session. Check `ensureActive()` before acting on any error.
+51. **A second reader finds what the author can't.** An independent review of code I had just hardened still found nine real bugs, several in the code added for robustness itself.
 
 50. **When the vendor's app works and yours doesn't, find out which door it uses.** The "router can't be changed" dead end was really "the router forwards a different port": the vendor's install guide named it (41101), and the vendor's own app showed how to talk through it.
 51. **A Qt app carries its protocol in plain sight.** Exported C++ symbols, moc class info (`IID_1 = Client`, `MID_1 = challenge(...)`) and `MethodID` enums gave interface and method numbers directly; only framing and the passcode handshake needed reading the machine code.

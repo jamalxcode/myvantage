@@ -16,6 +16,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
@@ -208,8 +210,12 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var network: Network? = null
     /** Bumped on every default-network change, so a session that was still choosing its route notices. */
     @Volatile private var networkGen = 0
-    /** Pending reconnect after a network change (main thread only). */
-    private var netRestart: Job? = null
+    /**
+     * No connection attempt before this time (monotonic ms): set on each network change, so a flapping
+     * network has settled before the app connects. Every connection opened on a network that then
+     * vanishes stays open on the controller's side (it never hears it was closed) and uses up a slot.
+     */
+    @Volatile private var holdUntil = 0L
     /** True once the network has been lost, so the next onAvailable counts as a change. */
     @Volatile private var lostNetwork = false
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -221,19 +227,11 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             if (previous != n && (previous != null || lostNetwork)) {
                 lostNetwork = false
                 networkGen++
+                holdUntil = nowMs() + 2_000
                 cmd?.close()
                 // Start over on the new network: the session may be mid-login or reading the configuration
-                // on the old one, and a fresh session also resets the backoff. Waits 2 s for the network to
-                // settle first: when it flaps, every connection opened in between is stranded on the
-                // controller's side (it never hears it was closed) and can use up its connection slots.
-                viewModelScope.launch(Dispatchers.Main) {
-                    netRestart?.cancel()
-                    netRestart = launch {
-                        delay(2_000)
-                        if (session?.isActive == true) connect(force = true, user = false)
-                        kick.trySend(Unit)
-                    }
-                }
+                // on the old one, and a fresh session also resets the backoff. It waits for holdUntil first.
+                viewModelScope.launch(Dispatchers.Main) { if (session?.isActive == true) connect(force = true, user = false) }
                 return
             }
             kick.trySend(Unit)
@@ -301,9 +299,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     }.getOrDefault(false)
 
     /** TLS or plain for [host]. [probe] also checks the host answers, which detection does anyway. */
-    private suspend fun pickTls(saved: SavedSettings, host: String, timeoutMs: Int, probe: Boolean): Boolean =
+    private suspend fun pickTls(saved: SavedSettings, host: String, timeoutMs: Int, probe: Boolean, pins: CertPins): Boolean =
         withContext(Dispatchers.IO) {
-            val pins = store.pins
             when (saved.tlsMode) {
                 TlsMode.ON -> { if (probe) openSocket(host, 3010, true, timeoutMs, pins).close(); true }
                 TlsMode.OFF -> { if (probe) openSocket(host, 3001, false, timeoutMs).close(); false }
@@ -323,14 +320,14 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
      * Home or away. With a remote address (RemoteVantage): on Wi-Fi the home address is tried first,
      * briefly; if it doesn't answer (or this is someone else's Wi-Fi) the remote address is used.
      */
-    private suspend fun pickRoute(saved: SavedSettings): Route {
+    private suspend fun pickRoute(saved: SavedSettings, pins: CertPins): Route {
         val home = saved.host
         val remote = saved.remoteHost
-        if (remote.isEmpty()) return Route(home, pickTls(saved, home, 5_000, probe = false), away = false)
+        if (remote.isEmpty()) return Route(home, pickTls(saved, home, 5_000, probe = false, pins), away = false)
         if (home.isNotEmpty() && onLocalNetwork()) {
             _state.value = connecting("Looking for the controller at home…")
             try {
-                return Route(home, pickTls(saved, home, 3_000, probe = true), away = false)
+                return Route(home, pickTls(saved, home, 3_000, probe = true, pins), away = false)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -345,7 +342,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         return try {
             // With the Equinox fallback available, check the command port really answers (a remembered
             // certificate would otherwise skip the check and the session would fail later instead).
-            Route(remote, pickTls(saved, remote, 15_000, probe = saved.equinoxEnabled), away = true)
+            Route(remote, pickTls(saved, remote, 15_000, probe = saved.equinoxEnabled, pins), away = true)
         } catch (e: CertificateChangedException) {
             throw e
         } catch (e: VantageException) {
@@ -406,6 +403,8 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun sessionLoop(s: SavedSettings) {
         var backoff = 1_000L
         while (true) {
+            // Let a network that just changed settle (see holdUntil); later changes extend the wait.
+            while (true) { val wait = holdUntil - nowMs(); if (wait <= 0) break; delay(wait) }
             if (offline()) {
                 // Trying now would only fail; the network callback wakes us as soon as one is back.
                 _state.value = ConnState.Error("No network connection. Waiting for Wi-Fi or mobile data…", retrying = true)
@@ -420,17 +419,22 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: CertificateChangedException) {
+                // A cancelled session's socket errors arrive as ordinary exceptions; this session is
+                // over, and the one that replaced it owns the screen now.
+                currentCoroutineContext().ensureActive()
                 _hasPins.value = true
                 blocked = true
                 _state.value = ConnState.Error(e.message ?: "Certificate changed", retrying = false)
                 appendLog("! ${e.message}")
                 return
             } catch (e: LoginException) {
+                currentCoroutineContext().ensureActive()
                 blocked = true
                 _state.value = ConnState.Error(e.message ?: "Login failed", retrying = false)
                 appendLog("! ${e.message}")
                 return
             } catch (e: Throwable) {
+                currentCoroutineContext().ensureActive()
                 Log.w(TAG, "Session ended", e)
                 retryError = e.message ?: e.javaClass.simpleName
                 _state.value = ConnState.Error(retryError!!, retrying = true)
@@ -458,14 +462,15 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             throw VantageException("Connecting took too long; starting over")
         }
         fun markConnected() { watchdog.cancel(); onConnected() }
-        val route = pickRoute(saved)
+        val pins = PendingPins(store.pins)
+        val route = pickRoute(saved, pins)
         checkNetwork()
         val useTls = route.tls
         // Over the internet (mobile data): longer connect and reply timeouts, and keepalives often
         // enough that carrier NAT doesn't drop the idle connection.
         slowLink = route.away
         val s = ConnectionSettings(
-            route.host, saved.username, saved.password, useTls, pins = store.pins,
+            route.host, saved.username, saved.password, useTls, pins = pins,
             connectTimeoutMs = if (route.away) 20_000 else 10_000,
         )
         if (route.equinox) appendLog("Control through the Equinox port; device list through port ${s.configPort}")
@@ -500,6 +505,11 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             }
             c.connect()
             if (route.equinox) store.setEquinoxHost(route.host)
+            // Logged in: the certificates seen are the controller's, so remember them now.
+            pins.commit()
+            // From here every step has its own bound and progress is visible, and a big configuration
+            // over mobile data can legitimately take minutes: the watchdog has done its job.
+            watchdog.cancel()
             cmd = c
             _hasPins.value = store.hasPins()
             checkNetwork() // the network changed while connecting: start again so the route is chosen anew
@@ -512,6 +522,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             /** Loads the configuration; returns the devices that weren't in the list before. */
             suspend fun refreshConfig(): List<Device> {
                 val objects = loadConfig(cfg, saved.cacheKey)
+                currentCoroutineContext().ensureActive() // never put an old session's list over a new one's
                 cfg.close()
                 // Keep levels we already know so the UI doesn't flicker back to "—".
                 val known = _devices.value
@@ -544,6 +555,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                     } catch (e: CertificateChangedException) {
                         throw e // ends the session: a different certificate is never just a refresh failure
                     } catch (e: Throwable) {
+                        currentCoroutineContext().ensureActive()
                         // Controls keep working with the saved list; the next connection tries again.
                         Log.w(TAG, "Configuration refresh failed", e)
                         appendLog("! Couldn't refresh the configuration: ${e.message}")
@@ -623,7 +635,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
      * rest; a failed category falls back to the cached list. Login errors are never swallowed.
      */
     private suspend fun loadConfig(cfg: ConfigClient, host: String): Map<Int, Device> {
-        val cached = store.loadDevices(host)
+        val cached = withContext(Dispatchers.IO) { store.loadDevices(host) }
         var failure: Throwable? = null
         var failures = 0
         suspend fun fetch(types: List<String>): List<VObject>? = if (failures >= 2) null else try {
@@ -639,6 +651,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive()
             Log.w(TAG, "Fetching $types failed", e)
             failure = failure ?: e
             failures++
@@ -682,6 +695,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive()
             Log.w(TAG, "Fetching thermostat sensors failed", e)
             cfg.reset()
             emptyMap()
@@ -689,7 +703,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
 
         val err = failure
         when {
-            err == null -> store.saveDevices(host, result.values)
+            err == null -> withContext(Dispatchers.IO) { store.saveDevices(host, result.values) }
             result.isEmpty() -> throw err
             else -> {
                 appendLog("! Config partly unavailable (${err.message}); using saved devices where needed")
@@ -798,7 +812,10 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
         // A thermostat event is newer than any poll in progress: make that poll discard its results.
         when (t.getOrNull(0)) {
             "S:THERMOP", "S:THERMFAN" -> t.getOrNull(1)?.toIntOrNull()?.let { climateEpoch.merge(it, 1, Int::plus) }
-            "S:TEMP" -> t.getOrNull(1)?.toIntOrNull()?.let { tempChildren[it] }?.let { climateEpoch.merge(it.first, 1, Int::plus) }
+            // Only set points (positions 3, 4): the room sensor reports often, and counting it would make
+            // every poll discard its results, so heating/cooling status would never update.
+            "S:TEMP" -> t.getOrNull(1)?.toIntOrNull()?.let { tempChildren[it] }?.takeIf { it.second != 1 }
+                ?.let { climateEpoch.merge(it.first, 1, Int::plus) }
         }
         when (t.getOrNull(0)) {
             "S:LOAD", "S:BLIND" -> setLevel(t.getOrNull(1)?.toIntOrNull(), t.getOrNull(2)?.toFloatOrNull())
@@ -874,8 +891,11 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 if (++attempt > 2) throw e
             } catch (e: NoReplyException) {
                 val alive = linkAlive(client, sentAt)
-                if (!idempotent || alive || ++attempt > 2) throw e
-                appendLog("Sending again after reconnecting: $line")
+                // Alive but silent: its reply (often an R:ERROR, which doesn't say what it answers) may have
+                // been taken as the late answer to an earlier timed-out command. Harmless commands get one
+                // more try; a dead link is reconnected first (awaitClient).
+                if (!idempotent || ++attempt > (if (alive) 1 else 2)) throw e
+                appendLog(if (alive) "No reply; sending again: $line" else "Sending again after reconnecting: $line")
             } catch (e: VantageException) {
                 // The connection broke while sending: it's unknown whether the controller got it.
                 if (!idempotent || ++attempt > 2) throw e

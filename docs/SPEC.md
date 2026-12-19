@@ -319,7 +319,14 @@ App hidden ──► session cancelled, sockets closed, state Idle
 - **Config fetch:** after two categories fail, the rest use the saved list.
 - **Liveness:** `CommandClient.lastReceivedMs` is updated by every line received. A keepalive or command without a reply counts as a miss only if nothing at all arrived since it was sent.
 - **Network change:** the old socket is closed at once, but the new session starts 2 s after the last change, so a flapping network doesn't strand a connection on the controller for every blip.
-- **Watchdog:** an attempt that hasn't reached Connected after 120 s (240 s with no saved device list) is abandoned and a new one starts.
+- **Watchdog:** an attempt that hasn't logged in after 120 s (240 s with no saved device list) is abandoned and a new one starts. After login it stops: each later step has its own timeout, and a large configuration over mobile data can take minutes.
+- **Certificates (trust on first use) are committed after login** (`PendingPins`): certificates first seen in a session are held back until the command-port login succeeds, so a device that merely answers on the port (someone else's Wi-Fi using the home address) is never remembered.
+- **Cancelled sessions:** every error handler in the session first checks the session is still active, so an attempt cancelled by Retry, Save or backgrounding never writes its socket error or an old device list over the new session.
+- **Network settle:** a network change sets `holdUntil` (now + 2 s); the session loop waits for it before any attempt, and later changes extend it.
+- **Replies and timeouts:** the reader and a timing-out `send` decide under one lock, so a reply is either delivered or the command is marked timed out, never both. An idempotent command that got no reply on a live link is sent once more (its reply may have been taken as a late answer to an earlier command).
+- **Writes:** a write that doesn't finish within the reply timeout closes the socket (the link is dead and the command lock is held).
+- **Config:** with no username, a hang-up on the config port is retried (the command port already showed no login is needed). A peer controller that fails is skipped for the rest of that client's life.
+- **Thermostat polls** are discarded only for mode, fan and set-point events, not room-temperature reports.
 - **Status lines:** each is handled in its own try/catch; a line over 1 MB ends the connection.
 - **Hang-up at login:** if the controller closes the connection before answering LOGIN, the error says it may be out of connection slots.
 - **The last error stays on screen while retrying** (`Connecting.lastError`), with a *Retry now* button, until a session connects or the user changes something. An attempt over the internet can take 20 s, and the error state itself only lasts for the backoff pause, so otherwise the reason would flash by.

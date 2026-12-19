@@ -437,3 +437,22 @@ The owner sent the Equinox app (1.6.13). Its native library was disassembled to 
 - v1.0.30: *NetworkOnMainThreadException*. The self-announcement after 3 s of silence ran on the session's (main-thread) scope. Fixed in v1.0.31.
 - v1.0.31: connected to 41101, but no sign-in within 25 s. No Console log was available, so v1.0.32 follows the Equinox app more closely: interface lookups right after connecting (which the Equinox app sends first), announcing after 1 s, and going ahead without sign-in when the controller answers but never sends a passcode challenge.
 - v1.0.32 Console (real controller): `<0:0-0:1.1([…])>` challenge → answered → `<0:0:1.11(0)>` (accepted, as a one-way alert) → `1.5()` getSerialNumber → `1.4(&0,&0,&0)` getInfo; no setId. The link ignored the alert and waited for setId. v1.0.33 handles Client alerts, treats acceptance as signed in, and keeps `&` on out-arguments.
+
+## 25. "Review and look for bugs, issues, unexpected problems, and fix them all"
+
+The screens, settings storage and discovery were read again (no bugs found), and an independent reviewer read the connection code. Nine findings, all checked and fixed in v1.0.36 (merged on top of the Equinox work in §24):
+
+| # | Problem | Fix |
+|---|---|---|
+| 1 | A connection attempt cancelled while blocked in a socket call (Retry, Save, backgrounding) got a socket error, not a cancellation, so it wrote "Socket closed" over the new session's screen, and could even replace the device list with the previous controller's | Every error handler checks the session is still active first |
+| 2 | The 2 s "let the network settle" wait was bypassed: closing the old socket made the session retry after 1 s anyway | A hold-until time that the session loop waits for |
+| 3 | Without a username, a hang-up on the device-list port (e.g. no free connection) was reported as "requires a username and password" and stopped retrying | Retried; the command port already decides whether a login is needed |
+| 4 | A failed controller in a multi-controller system was asked again for every object type (a 30 s timeout each), so a first load could exceed the watchdog and restart forever | Failed controllers are skipped for the rest of the load; the watchdog ends at login |
+| 5 | Every room-temperature report invalidated the 30 s thermostat poll, so heating/cooling status could never update | Only mode, fan and set-point events invalidate it |
+| 6 | A reply arriving exactly at the timeout could be both delivered and counted as late, so the next command's error was swallowed | Reader and timeout decide under one lock; harmless commands get one more try |
+| 7 | A write blocked on a dead link held the command lock until the 90–120 s read timeout | The socket is closed if a write takes longer than the reply timeout |
+| 8 | On someone else's Wi-Fi, a device answering at the home address could have its certificate remembered, so the real controller was later refused | Certificates are remembered only after a successful login |
+| 9 | Device-cache JSON was read and written on the UI thread | Moved off it |
+
+**Emulator checks:** TLS setup remembers the certificate after login; a changed certificate is still refused and the original works again after Retry; Reconnect tapped during a stuck login shows no stale error and connects 2 s after the controller answers; network flapping with a 2-connection limit still strands connections (the test network stays up a little over 2 s each time), and recovery then depends on the controller freeing them, as tested in §23. 59 unit tests (71 after the merge, with a readable "unknown host" reason added).
+

@@ -91,6 +91,26 @@ interface CertPins {
     fun put(key: String, fingerprint: String)
 }
 
+/**
+ * Certificates first seen in this session are held back until [commit], which the app calls once
+ * login has succeeded. Otherwise a device that merely answers on the right port (someone else's
+ * Wi-Fi using the same home address) would get its certificate remembered, and the real controller
+ * would then be refused as "certificate changed". After [commit], new ones are stored at once.
+ */
+class PendingPins(private val base: CertPins) : CertPins {
+    private val pending = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var committed = false
+    override fun get(key: String): String? = base.get(key) ?: pending[key]
+    override fun put(key: String, fingerprint: String) {
+        if (committed) base.put(key, fingerprint) else pending[key] = fingerprint
+    }
+    fun commit() {
+        committed = true
+        pending.forEach { (k, v) -> if (base.get(k) == null) base.put(k, v) }
+        pending.clear()
+    }
+}
+
 /** SHA-256 of a certificate, as hex. */
 internal fun fingerprint(der: ByteArray): String =
     java.security.MessageDigest.getInstance("SHA-256").digest(der).joinToString("") { "%02x".format(it) }
@@ -182,6 +202,7 @@ internal fun socketReason(e: Throwable): String {
     val m = e.message.orEmpty()
     return when {
         e is SocketTimeoutException -> "timed out"
+        e is UnknownHostException -> "unknown host: check the address"
         "ECONNREFUSED" in m || "refused" in m.lowercase() -> "connection refused"
         "EHOSTUNREACH" in m -> "host unreachable"
         "ENETUNREACH" in m -> "network unreachable"
@@ -299,6 +320,7 @@ class ConfigClient(
     @Volatile var peers: List<Int> = emptyList()
         private set
     private var askSysInfo = true
+    private val deadPeers = mutableSetOf<Int>()
     private var input: InputStream? = null
     private var output: OutputStream? = null
 
@@ -336,8 +358,11 @@ class ConfigClient(
             val resp = try {
                 request(sysInfo, "</IIntrospection>")
             } catch (e: ClosedByControllerException) {
-                // aiovantage notes that unauthorized requests can make the controller hang up.
-                throw LoginException("This controller requires a username and password")
+                // aiovantage notes that unauthorized requests can make the controller hang up, but the
+                // command port has already said no login is needed; more likely the controller has no free
+                // connection, which clears by itself. So this is retried rather than reported as a bad login.
+                throw VantageException("The controller's device list service closed the connection. It may have " +
+                    "no free connections right now; the app keeps trying.", e)
             }
             if (!resp.contains("<SysInfo", ignoreCase = true)) {
                 reset()
@@ -391,6 +416,7 @@ class ConfigClient(
         val out = LinkedHashMap<Int, VObject>()
         fetchFrom(types, null, out)
         for (master in peers) {
+            if (master in deadPeers) continue
             try {
                 fetchFrom(types, master, out)
             } catch (e: LoginException) {
@@ -400,7 +426,9 @@ class ConfigClient(
             } catch (e: ConfigPortUnreachableException) {
                 throw e
             } catch (e: Exception) {
-                // One misbehaving controller shouldn't lose the others' objects.
+                // One misbehaving controller shouldn't lose the others' objects, and isn't asked again
+                // for the other object types (each attempt could cost a full read timeout).
+                deadPeers += master
                 reset()
             }
         }
@@ -583,10 +611,18 @@ class CommandClient(
                     lastReceivedMs = nowMs()
                     if (line.isEmpty()) continue
                     if (line.startsWith("R:")) {
-                        val p = pending
-                        val matches = p != null && responseMatches(line, p.first)
-                        if (takenByOrphan(line, matches)) { _events.tryEmit(line); continue }
-                        if (matches && p!!.second.complete(line)) continue
+                        // Under the same lock as a timing-out send, so a reply is either delivered or the
+                        // command is marked timed out, never both.
+                        val taken = synchronized(orphans) {
+                            val p = pending
+                            val matches = p != null && responseMatches(line, p.first)
+                            when {
+                                takenByOrphan(line, matches) -> false
+                                matches -> p!!.second.complete(line)
+                                else -> false
+                            }
+                        }
+                        if (taken) continue
                     }
                     _events.tryEmit(line)
                 }
@@ -663,6 +699,10 @@ class CommandClient(
 
     private suspend fun write(line: String) = withContext(Dispatchers.IO) {
         val out = output ?: throw NotSentException()
+        // A write blocks (ignoring cancellation) when the send buffer is full on a dead link, and the
+        // command lock is held meanwhile. If it doesn't finish in time the link is dead: close it.
+        val sock = socket
+        val guard = scope.launch { delay(replyTimeoutMs); runCatching { sock?.close() } }
         try {
             out.write("$line\n".toByteArray(Charsets.UTF_8))
             out.flush()
@@ -670,6 +710,8 @@ class CommandClient(
             // The reader saw why first (e.g. the controller hung up): that's the useful reason, not "Socket closed".
             val why = if (disconnected.isCompleted) disconnected.getCompleted() else null
             throw (why as? VantageException) ?: friendlyError(e, s.host, s.commandPort)
+        } finally {
+            guard.cancel()
         }
     }
 
@@ -705,10 +747,14 @@ class CommandClient(
                     if (disconnected.isCompleted) throw NotSentException()
                     write(line)
                     withTimeoutOrNull(wait) { d.await() }
-                        ?: run {
-                            synchronized(orphans) { orphans.addLast(System.nanoTime() / 1_000_000 + ORPHAN_MS) }
-                            throw NoReplyException("No reply to ${line.substringBefore(' ')}")
+                        ?: synchronized(orphans) {
+                            // The reply may have landed just as the wait ended: then it's not late.
+                            if (d.isCompleted && !d.isCancelled) return@synchronized d.getCompleted()
+                            pending = null
+                            orphans.addLast(System.nanoTime() / 1_000_000 + ORPHAN_MS)
+                            null
                         }
+                        ?: throw NoReplyException("No reply to ${line.substringBefore(' ')}")
                 } finally {
                     if (pending?.second === d) pending = null
                 }

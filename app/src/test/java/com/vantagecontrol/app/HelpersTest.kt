@@ -90,6 +90,10 @@ class FriendlyErrorTest {
         }
     }
 
+    @Test fun unknownHostIsReadable() {
+        assertEquals("unknown host: check the address", socketReason(java.net.UnknownHostException("10.0.2.210.0.2.2: No address associated with hostname")))
+    }
+
     @Test fun unknownLongMessageFallsBackToType() {
         val raw = java.io.IOException("x".repeat(200))
         assertEquals("Network error with h:1 (IOException)", friendlyError(raw, "h", 1).message)
@@ -161,6 +165,34 @@ class CertPinTest {
 
     @Test fun fingerprintIsSha256Hex() {
         assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", fingerprint(ByteArray(0)))
+    }
+}
+
+class PendingPinsTest {
+    private class MemPins : CertPins {
+        val m = mutableMapOf<String, String>()
+        override fun get(key: String) = m[key]
+        override fun put(key: String, fingerprint: String) { m[key] = fingerprint }
+    }
+
+    @Test fun certificateIsRememberedOnlyAfterLogin() {
+        val base = MemPins()
+        val p = PendingPins(base)
+        checkPin(p, "h", 3010, "aa")
+        assertTrue("not stored before login", base.m.isEmpty())
+        checkPin(p, "h", 3010, "aa") // same session: still checked against the pending one
+        p.commit()
+        assertEquals("aa", base.m["3010"])
+        checkPin(p, "h", 2010, "bb") // after login, new ones are stored straight away
+        assertEquals("bb", base.m["2010"])
+    }
+
+    @Test fun abandonedSessionLeavesNothingBehind() {
+        val base = MemPins()
+        checkPin(PendingPins(base), "h", 3010, "foreign")
+        // The next session (e.g. the real controller) starts clean.
+        checkPin(PendingPins(base), "h", 3010, "real")
+        assertTrue(base.m.isEmpty())
     }
 }
 
