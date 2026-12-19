@@ -32,7 +32,7 @@ Needs Android 8.0 (API 26) or newer.
 | Apps | MyVantage and RemoteVantage, built together on every release |
 | Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
 | Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage (remote access still needs the router set up) |
-| RemoteVantage needs | Router forwarding ports 2010 and 3010 to the controller (see [Setup](#setup)) |
+| RemoteVantage needs | Router forwarding ports 2010 and 3010 to the controller (see [Setup](#setup)), or only the Equinox app's port 41101 plus 2001 (see [Equinox port](#only-the-equinox-apps-port-is-forwarded-41101)) |
 | Automated tests | 71, run by CI before every release |
 
 <img src="docs/climate-tab.png" alt="Climate tab" width="280" align="right">
@@ -247,6 +247,7 @@ CI runs them before every release:
 - **Systems with more than one controller:** objects are listed from every controller, as aiovantage does: each is asked with a `<?Master n?>` request prefix, using the peer list from `GetSysInfo`. Not yet tested on such a system. Live status for objects on the other controllers depends on the controller the app connects to passing it on.
 - Blind position reporting may vary by blind type (e.g. some Somfy children).
 - `targetSdk` is 35. Raising it to 37+ turns on Android 17's local network protection, and the app would then have to request `ACCESS_LOCAL_NETWORK`.
+- **Connection slots:** a phone that loses its network leaves its connection open on the controller until the controller times it out. If the network switches on and off every few seconds and the controller allows only a few connections, these leftovers can block a reconnect for a while. The app explains this on screen and connects by itself once the controller frees them. The real controller's limit is unknown.
 - Not yet supported: fan speeds on HVAC gateway zones, RGB / color-temperature loads, sensors, keypad buttons, GMem variables. aiovantage covers all of these and is the reference for adding them.
 
 ## Version history

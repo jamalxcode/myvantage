@@ -456,3 +456,9 @@ The screens, settings storage and discovery were read again (no bugs found), and
 
 **Emulator checks:** TLS setup remembers the certificate after login; a changed certificate is still refused and the original works again after Retry; Reconnect tapped during a stuck login shows no stale error and connects 2 s after the controller answers; network flapping with a 2-connection limit still strands connections (the test network stays up a little over 2 s each time), and recovery then depends on the controller freeing them, as tested in §23. 59 unit tests (71 after the merge, with a readable "unknown host" reason added).
 
+**Merge:** while this review ran, another session pushed the Equinox work (§24, v1.0.30–v1.0.35). The fixes were rebased on top of it, keeping both: the Equinox route and the new pins/settle logic now share one connect path. The merged build was checked on the emulator: it connects, a tap is delivered, a dead link is noticed in about 30 s and recovery takes 2 s.
+
+**Released as v1.0.36** (both APKs). Install the newest release.
+
+**Remaining limit:** connections stranded by a phone that lost its network stay open on the controller until it times them out. With a harsh on/off network and a 2-connection limit they can block a reconnect for a while; the app explains this and reconnects by itself once they're freed. The real controller's limit is unknown.
+
