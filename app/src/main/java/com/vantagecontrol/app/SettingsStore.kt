@@ -17,7 +17,11 @@ data class SavedSettings(
     val tlsMode: TlsMode = TlsMode.AUTO,
     /** RemoteVantage only: the address used away from home (e.g. a public IP). Empty = home only. */
     val remoteHost: String = "",
+    /** RemoteVantage only: the Equinox Mobile Passcode, for control through the Equinox port (41101). */
+    val equinoxPasscode: String = "",
 ) {
+    /** The Equinox port is a fallback for RemoteVantage, where the router may forward only that port. */
+    val equinoxEnabled: Boolean get() = BuildConfig.REMOTE
     /** The controller's identity for the device cache: the home address, else the remote one. */
     val cacheKey: String get() = host.ifEmpty { remoteHost }
     override fun toString() = "SavedSettings(host=$host, remoteHost=$remoteHost, user=$username, tls=$tlsMode)"
@@ -85,7 +89,8 @@ class SettingsStore(private val ctx: Context) {
                 p.contains("tls") -> if (p.getBoolean("tls", true)) TlsMode.ON else TlsMode.OFF // v1.0.x settings
                 else -> TlsMode.AUTO
             }
-            SavedSettings(host, p.getString("user", "") ?: "", p.getString("pass", "") ?: "", mode, remote)
+            SavedSettings(host, p.getString("user", "") ?: "", p.getString("pass", "") ?: "", mode, remote,
+                p.getString("eqPass", "") ?: "")
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't read settings", e)
             null
@@ -98,7 +103,7 @@ class SettingsStore(private val ctx: Context) {
         runCatching {
             p.edit().clear().putString("host", s.host).putString("user", s.username)
                 .putString("pass", s.password).putString("tlsMode", s.tlsMode.name)
-                .putString("remoteHost", s.remoteHost).apply()
+                .putString("remoteHost", s.remoteHost).putString("eqPass", s.equinoxPasscode).apply()
         }.onFailure { Log.w(TAG, "Couldn't save settings", it) }
     }
 
@@ -110,6 +115,21 @@ class SettingsStore(private val ctx: Context) {
         val set = (cache.getStringSet("tlsHosts", null) ?: emptySet()) + host
         cache.edit().putStringSet("tlsHosts", set).apply()
     }
+
+    /**
+     * This phone's serial number on the Equinox bus, made up once and kept: the controller licenses
+     * Equinox devices by serial, so a new one each time would use up a license per session.
+     */
+    fun equinoxSerial(): Int {
+        cache.getInt("eqSerial", 0).takeIf { it > 0 }?.let { return it }
+        val n = java.security.SecureRandom().nextInt(0x7fffffff - 1_000_000) + 1_000_000
+        cache.edit().putInt("eqSerial", n).apply()
+        return n
+    }
+
+    /** The remote address where the Equinox port worked last time, so it's tried first. */
+    fun equinoxHost(): String? = cache.getString("eqHost", null)
+    fun setEquinoxHost(host: String) { cache.edit().putString("eqHost", host).apply() }
 
     /** Remembered controller certificates (trust on first use). No secrets: fingerprints are public. */
     val pins: CertPins = object : CertPins {

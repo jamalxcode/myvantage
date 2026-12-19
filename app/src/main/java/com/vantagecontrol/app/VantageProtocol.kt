@@ -511,6 +511,22 @@ class ConfigClient(
 }
 
 /**
+ * A live control connection that takes host commands ("INVOKE 12 Load.SetLevel 50") and returns
+ * host-style replies ("R:INVOKE ..."). [CommandClient] is the controller's own host command service;
+ * [EquinoxLink] translates the same commands for the Equinox port (41101), for routers that forward
+ * only that one.
+ */
+interface HostLink : Closeable {
+    val events: SharedFlow<String>
+    val disconnected: CompletableDeferred<Throwable>
+    val isOpen: Boolean
+    val lastReceivedMs: Long
+    suspend fun connect()
+    /** [timeoutMs] below 0 means the link's own default. */
+    suspend fun send(cmd: String, timeoutMs: Long = -1, background: Boolean = false): String
+}
+
+/**
  * Client for the Host Command service. Supports request/response commands and
  * pushes unsolicited lines ("S:...", "EL:...", stray "R:...") to [events].
  */
@@ -519,7 +535,7 @@ class CommandClient(
     private val scope: CoroutineScope,
     private val readTimeoutMs: Int = 120_000,
     private val replyTimeoutMs: Long = 10_000,
-) : Closeable {
+) : HostLink {
     @Volatile private var socket: Socket? = null
     @Volatile private var output: OutputStream? = null
     private var readerJob: Job? = null
@@ -533,21 +549,21 @@ class CommandClient(
     private val orphans = ArrayDeque<Long>()
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    val events: SharedFlow<String> = _events
+    override val events: SharedFlow<String> = _events
 
     /** Completes once, with the cause, when the connection is gone (including after [close]). */
-    val disconnected = CompletableDeferred<Throwable>()
+    override val disconnected = CompletableDeferred<Throwable>()
 
-    val isOpen: Boolean get() = socket != null && !disconnected.isCompleted
+    override val isOpen: Boolean get() = socket != null && !disconnected.isCompleted
 
     /**
      * When the controller last sent anything (ms, monotonic). A slow link answers late but keeps
      * sending; a dead one sends nothing. Liveness checks use this, not just whether one reply came in time.
      */
-    @Volatile var lastReceivedMs: Long = nowMs()
+    @Volatile override var lastReceivedMs: Long = nowMs()
         private set
 
-    suspend fun connect() {
+    override suspend fun connect() {
         val sock = withContext(Dispatchers.IO) {
             openSocket(s.host, s.commandPort, s.useTls, s.connectTimeoutMs, s.pins).also {
                 // Stored before withContext returns: if the caller is cancelled now, close() still finds it.
@@ -665,8 +681,9 @@ class CommandClient(
      * [background] commands (status polling, keepalives) let user commands go first.
      * Throws [NotSentException] if there is no connection, [NoReplyException] if no reply came in time.
      */
-    suspend fun send(cmd: String, timeoutMs: Long = replyTimeoutMs, background: Boolean = false): String {
+    override suspend fun send(cmd: String, timeoutMs: Long, background: Boolean): String {
         val line = sanitize(cmd)
+        val wait = if (timeoutMs < 0) replyTimeoutMs else timeoutMs
         if (!background) urgentWaiting.incrementAndGet()
         try {
             // A background command never queues on the lock (the lock is first come, first served, so a
@@ -687,7 +704,7 @@ class CommandClient(
                     // The reader may have died between the check above and publishing `pending`.
                     if (disconnected.isCompleted) throw NotSentException()
                     write(line)
-                    withTimeoutOrNull(timeoutMs) { d.await() }
+                    withTimeoutOrNull(wait) { d.await() }
                         ?: run {
                             synchronized(orphans) { orphans.addLast(System.nanoTime() / 1_000_000 + ORPHAN_MS) }
                             throw NoReplyException("No reply to ${line.substringBefore(' ')}")

@@ -415,3 +415,19 @@ Also added: a 2-minute connecting watchdog, a 1 MB limit on a status line, and e
 
 **Limit that remains:** a connection from a phone that suddenly lost its network stays open on the controller until the controller notices. If the controller allows few connections, that can block a reconnect for a while; the app explains it and keeps trying.
 
+
+## 24. "The official app works with no router changes; see how it does it and do the same"
+
+The owner can't change the router, which forwards only 2001 and, as it turned out, the Equinox app's port. Vantage's Equinox setup guide says remote Equinox access needs **port 41101** forwarded to the controller; the Equinox app has no cloud service.
+
+The owner sent the Equinox app (1.6.13). Its native library was disassembled to learn the protocol on 41101 (§2.4 of the spec): text envelopes, a passcode challenge (AES-128 + HMAC-SHA1), a per-device license request, and numeric method ids for Load, Blind, Task and Thermostat.
+
+**Changes (RemoteVantage):**
+- `EquinoxLink`: signs in like the Equinox app and translates the app's host commands, so the rest of the app is unchanged (`HostLink` interface shared with `CommandClient`).
+- Settings: an **Equinox passcode** field.
+- Route: if 3010/3001 don't answer but 41101 does, control goes through it; the device list still comes from 2001/2010. The top bar says *"· Equinox port"*.
+- Lights and blinds are re-read every 45 s (no status events on this port).
+
+**Tested** against a simulated Equinox controller: sign-in, wrong passcode, a controller that waits for the phone to announce itself, a silent controller, commands and replies. The real controller hasn't been tried yet; every bus message shows in the Console tab.
+
+**Licensing:** the controller sees the phone as one more Equinox device, which needs its own license. The app requests one the normal way and doesn't reuse another device's identity.

@@ -105,7 +105,7 @@ fun App(vm: VantageViewModel = viewModel()) {
                                         r == null -> "Connected"
                                         !BuildConfig.REMOTE -> "Connected · ${r.host}"
                                         else -> "Connected ${if (r.away) "remotely" else "at home"} · ${r.host}" +
-                                            if (r.away && !r.tls) " · unencrypted" else ""
+                                            if (r.equinox) " · Equinox port" else if (r.away && !r.tls) " · unencrypted" else ""
                                     }
                                 }
                                 is ConnState.Error -> if (s.retrying) "Offline · retrying" else "Offline"
@@ -385,6 +385,9 @@ private fun SettingsScreen(
     var user by rememberSaveable { mutableStateOf(current?.username ?: "") }
     // Not rememberSaveable (Bundles aren't encrypted): the draft lives in the ViewModel, so a rotation keeps it.
     var pass by remember { mutableStateOf(draftPassword ?: current?.password ?: "") }
+    // Like the password: not in a saved-state Bundle.
+    var eqPass by remember { mutableStateOf(current?.equinoxPasscode ?: "") }
+    var showEqPass by remember { mutableStateOf(false) }
     var tls by rememberSaveable { mutableStateOf(current?.tlsMode ?: TlsMode.AUTO) }
     var showPass by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
@@ -465,6 +468,22 @@ private fun SettingsScreen(
                 })
             Text("A non-admin user needs Read State, Write State and Read Config permissions in Design Center.",
                 style = MaterialTheme.typography.labelSmall)
+            if (BuildConfig.REMOTE) {
+                Text("Equinox port", style = MaterialTheme.typography.titleSmall)
+                Text("If your router forwards only the Equinox app's port (41101), control goes through it. " +
+                    "Enter the passcode you use in the Equinox app. The controller treats this phone as one more " +
+                    "Equinox device, so it needs a free Equinox license.", style = MaterialTheme.typography.labelSmall)
+                OutlinedTextField(eqPass, { eqPass = it }, Modifier.fillMaxWidth(), label = { Text("Equinox passcode") },
+                    singleLine = true,
+                    visualTransformation = if (showEqPass) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    trailingIcon = {
+                        IconButton(onClick = { showEqPass = !showEqPass }) {
+                            Icon(if (showEqPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                if (showEqPass) "Hide passcode" else "Show passcode")
+                        }
+                    })
+            }
 
             Text("Encryption", style = MaterialTheme.typography.titleSmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -504,7 +523,7 @@ private fun SettingsScreen(
                 Button(
                     // RemoteVantage needs the remote address; the home address is optional.
                     enabled = if (BuildConfig.REMOTE) normalizeHost(remote).isNotEmpty() else normalizeHost(host).isNotEmpty(),
-                    onClick = { onSave(SavedSettings(host, user, pass, tls, remote)) },
+                    onClick = { onSave(SavedSettings(host, user, pass, tls, remote, if (BuildConfig.REMOTE) eqPass else "")) },
                 ) {
                     Text("Save & connect")
                 }

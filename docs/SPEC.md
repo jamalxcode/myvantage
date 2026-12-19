@@ -63,6 +63,7 @@ The controller exposes two TCP services. The app uses both.
 |---|---|---|---|---|
 | ACI (config) | 2001 | 2010 | XML request/response | Listing objects, controller info |
 | Host commands | 3001 | 3010 | Text lines, `\n`-terminated | Control, status, live events |
+| Equinox bus (RemoteVantage fallback) | 41101 | — | Text envelopes `<…>` | Control when 3010/3001 aren't reachable (§2.4) |
 
 ### 2.1 Transport
 - **Connect timeout:** 10 s. The TLS handshake is also bounded by 10 s.
@@ -242,6 +243,50 @@ Level reads stop for a category after 3 commands in a row get no reply.
 - **Levels** are clamped to 0…100.
 
 ---
+
+### 2.4 Equinox port (41101)
+
+The official Equinox app (`com.vantage.EquinoxApp2` 1.6.13) controls the house over TCP port 41101 only. Its protocol was read from that app's native library (`libtptng`: `VEthernetBus::CommandWriter/CommandReader`, `VEthernetBusClient`, the `I<Device>` classes' `MethodID` enums). It is not documented by Vantage. Code: `EquinoxBus.kt`.
+
+**Framing.** Plain text, no TLS, one message per `<…>` envelope (`\>` escapes a `>` inside):
+
+| Kind | Form |
+|---|---|
+| Command | `<0:DEST-SEQ:IFACE.METHOD(ARGS)>` |
+| Reply | `<0:DEST-SEQ:IFACE.METHOD(OUT-ARGS)=RESULT[:EXTRA]>` (header and call echoed) |
+| Alert | `<0:DEST:IFACE.METHOD(ARGS)>` (no sequence, no reply) |
+
+`0` is the protocol version. `DEST` is the object VID (0 = the controller), `SEQ` counts up per command. `IFACE` and `METHOD` are decimal, `#hex` or names. Arguments: decimal integers; byte arrays as uppercase hex in brackets (`[0A1B]`); real numbers as integers ×1000.
+
+**Sign-in.** The controller calls the phone's `Client` interface (id 1):
+
+| Call | Phone's answer |
+|---|---|
+| `1.3` find() | reply, then after 0.1–1.5 s the alert `<0:0:0.1(SERIAL)>` (also `0.0(SERIAL)`). If the controller sends nothing within 3 s, the phone announces itself anyway. |
+| `1.1` challenge(bytes[20]) | `HMAC-SHA1(passcode, AES-128-CBC-decrypt(first 16 bytes))`, 20 bytes. AES key: the passcode's first 16 bytes, zero padded; IV `140CF8B6F5877D677619D6795346B755`. |
+| `1.11` authenticationResult(r) | 0 accepted, 4 no passcode configured, anything else refused (→ login error, no retry) |
+| `1.7` setId(id) | reply; the phone then requests a license: `<0:0-SEQ:0.7(1)>` |
+| `1.12` licenseStatus(a,b) | logged; `a = 0` is reported as "no license" |
+| `1.4` getInfo, `1.5` getSerialNumber, `1.10` getObjectType, `1.9` ping, others | `1,6,13`; the serial; `"EqUX"`; plain acknowledgements |
+
+The serial is a random number made once per installation and kept, because the controller licenses Equinox devices per serial. Sign-in must finish within 25 s.
+
+**Control.** Host commands are translated (`translateHostCommand`):
+
+| Host command | Bus |
+|---|---|
+| `LOAD v x`, `INVOKE v Load.SetLevel x` | `Load.0(x×1000)` |
+| `GETLOAD v`, `INVOKE v Load.GetLevel` | `Load.3221225473()` (0xC0000001) |
+| `INVOKE v Blind.Open/Close/Stop` | `Blind.0/1/2()` |
+| `INVOKE v Blind.GetPosition` | `Blind.3221225476()` |
+| `INVOKE v Task.Start` | `Task.0(v,0,0,0)` (as the Equinox app calls it) |
+| `INVOKE v Thermostat.Set{Heat,Cool}SetPoint x` | `Thermostat.3/5(x×1000)` |
+| `INVOKE v Thermostat.SetOperationMode m`, `SetFanMode f` | `Thermostat.7(m)`, `Thermostat.9(f)` |
+| `INVOKE v Thermostat.Get…` | getter ids (0xC0000000 + index) |
+
+Getter values are taken from the first out-argument, else from the result, and scaled back from ×1000 where the value is fixed point. A non-zero result on a setter becomes `R:ERROR:12`. Classic thermostat commands aren't available (`R:ERROR:8`), so the INVOKE forms are used. `STATUS` is accepted but there are no events: lights and blinds are re-read every 45 s. `ECHO`/`VERSION` read the first load's level as a real round trip. Lines typed in the Console that start with `<` are sent unchanged.
+
+**Route.** RemoteVantage, away from home: the command port is now probed. If it doesn't answer but 41101 does, the session uses the Equinox link for control and the config port for the device list (2010 if it answers, else 2001). The address is remembered, and next time 41101 is tried first.
 
 ## 3. App behaviour
 

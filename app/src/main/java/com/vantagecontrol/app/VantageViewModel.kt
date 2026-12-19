@@ -139,7 +139,8 @@ internal fun revertChange(cur: Climate, before: Climate, after: Climate): Climat
 }
 
 /** Where the current session is connected: [away] means over the internet (the remote address). */
-data class Route(val host: String, val tls: Boolean, val away: Boolean)
+/** [equinox]: control goes through the Equinox port (41101) because the command ports don't answer. */
+data class Route(val host: String, val tls: Boolean, val away: Boolean, val equinox: Boolean = false)
 
 class VantageViewModel(app: Application) : AndroidViewModel(app) {
     /** Opened off the main thread (Keystore and decryption can be slow on some phones); see init. */
@@ -180,7 +181,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     private val _messages = Channel<String>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val messages: Flow<String> = _messages.receiveAsFlow()
 
-    @Volatile private var cmd: CommandClient? = null
+    @Volatile private var cmd: HostLink? = null
     /** Child Temperature objects of thermostats: temperature vid -> (thermostat vid, Parent position). */
     @Volatile private var tempChildren: Map<Int, Pair<Int, Int>> = emptyMap()
     /**
@@ -337,11 +338,22 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         _state.value = connecting("Connecting remotely…")
+        // The Equinox port worked here before: try it first, so the command ports' timeout isn't paid every time.
+        if (saved.equinoxEnabled && store.equinoxHost() == remote && equinoxAnswers(remote)) {
+            return Route(remote, tls = equinoxConfigTls(remote), away = true, equinox = true)
+        }
         return try {
-            Route(remote, pickTls(saved, remote, 15_000, probe = false), away = true)
+            // With the Equinox fallback available, check the command port really answers (a remembered
+            // certificate would otherwise skip the check and the session would fail later instead).
+            Route(remote, pickTls(saved, remote, 15_000, probe = saved.equinoxEnabled), away = true)
         } catch (e: CertificateChangedException) {
             throw e
         } catch (e: VantageException) {
+            // The router forwards neither command port. The Equinox app's port may still be open: use it.
+            if (saved.equinoxEnabled && equinoxAnswers(remote)) {
+                appendLog("Command ports don't answer, but the Equinox port (${EquinoxProtocol.PORT}) does; using it")
+                return Route(remote, tls = equinoxConfigTls(remote), away = true, equinox = true)
+            }
             // At home, many routers can't reach their own internet address from inside (no "NAT loopback").
             if (home.isEmpty() && onLocalNetwork()) throw VantageException(
                 "${e.message} If you're on your home Wi-Fi, also enter the controller's home address in " +
@@ -349,6 +361,13 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             throw e
         }
     }
+
+    /** The device list still comes from the config port: the encrypted one (2010) if the router forwards it. */
+    private suspend fun equinoxConfigTls(host: String): Boolean = withContext(Dispatchers.IO) { portAnswers(host, 2010) }
+
+    /** True if something accepts a connection on the Equinox port within 3 s (no data is sent). */
+    private suspend fun equinoxAnswers(host: String): Boolean =
+        withContext(Dispatchers.IO) { portAnswers(host, EquinoxProtocol.PORT) }
 
     /** Starts a session if none is running. [force] restarts it (e.g. the user tapped retry). */
     /** [user]: the user asked (Retry, Save, Forget), which also lifts a login or certificate block. */
@@ -449,12 +468,14 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             route.host, saved.username, saved.password, useTls, pins = store.pins,
             connectTimeoutMs = if (route.away) 20_000 else 10_000,
         )
+        if (route.equinox) appendLog("Control through the Equinox port; device list through port ${s.configPort}")
         useClassic.clear()
         appendLog("Connecting to ${s.host} (${if (useTls) "TLS" else "plain"}${if (route.away) ", remote" else ""})")
-        if (route.away && !useTls) appendLog("! Remote connection is unencrypted: forward ports 2010/3010 to use TLS")
+        if (route.equinox) appendLog("! The Equinox port is unencrypted (the official Equinox app uses it the same way)")
+        else if (route.away && !useTls) appendLog("! Remote connection is unencrypted: forward ports 2010/3010 to use TLS")
 
         val cfg = ConfigClient(s)
-        var client: CommandClient? = null
+        var client: HostLink? = null
         // Blocking socket reads ignore coroutine cancellation; closing the sockets unblocks them,
         // so a settings change or backgrounding stops the old session immediately.
         val closer = launch { try { awaitCancellation() } finally { cfg.close(); client?.close() } }
@@ -462,8 +483,14 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
             // Host commands first: with a saved device list the controls work as soon as we're logged
             // in, and the configuration is refreshed in the background. Without one, wait for it.
             _state.value = connecting("Logging in…")
-            val c = if (route.away) CommandClient(s, this, readTimeoutMs = 90_000, replyTimeoutMs = 15_000)
-                else CommandClient(s, this)
+            val c: HostLink = when {
+                route.equinox -> EquinoxLink(
+                    route.host, saved.equinoxPasscode, store.equinoxSerial(), this, ::appendLog,
+                    keepaliveVid = { _devices.value.values.firstOrNull { it.kind == Kind.LIGHT && it.type == "Load" }?.vid },
+                )
+                route.away -> CommandClient(s, this, readTimeoutMs = 90_000, replyTimeoutMs = 15_000)
+                else -> CommandClient(s, this)
+            }
             client = c
             launch {
                 c.events.collect { line ->
@@ -472,6 +499,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             c.connect()
+            if (route.equinox) store.setEquinoxHost(route.host)
             cmd = c
             _hasPins.value = store.hasPins()
             checkNetwork() // the network changed while connecting: start again so the route is chosen anew
@@ -523,6 +551,13 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
                         emptyList()
                     }
                     if (added.isNotEmpty()) readInitialLevels(c, added)
+                }
+            }
+            // The Equinox link has no status events: re-read lights and blinds every so often instead.
+            if (route.equinox) launch {
+                while (true) {
+                    delay(45_000)
+                    if (c.isOpen) readInitialLevels(c, _devices.value.values.toList())
                 }
             }
             // Heating/cooling status has no status event, so thermostats are also re-read periodically.
@@ -665,7 +700,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Reads current levels. Short timeouts; gives up on a category after repeated silence. */
-    private suspend fun readInitialLevels(c: CommandClient, devices: Collection<Device>) {
+    private suspend fun readInitialLevels(c: HostLink, devices: Collection<Device>) {
         // GETLOAD <vid>             -> R:GETLOAD <vid> <level>
         // INVOKE <vid> Blind.GetPosition -> R:INVOKE <vid> <position> Blind.GetPosition
         suspend fun readAll(list: List<Device>, request: (Int) -> String, replyVerb: String) {
@@ -694,7 +729,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
      * If an INVOKE is refused, the classic command (GETTHERMTEMP etc.) is tried instead. If the
      * controller stops answering, the rest is skipped so the command channel isn't held up.
      */
-    private suspend fun readClimate(c: CommandClient, vid: Int) {
+    private suspend fun readClimate(c: HostLink, vid: Int) {
         val epoch = climateEpoch[vid]
         var silent = false
         /** null = refused/unknown; throws nothing. Sets [silent] on a timeout. */
@@ -790,7 +825,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
      * The live command connection. If there is none (the link just dropped), starts a reconnect and
      * waits up to [waitMs] for it, so a tap made during a short outage still goes through.
      */
-    private suspend fun awaitClient(waitMs: Long = 20_000): CommandClient? {
+    private suspend fun awaitClient(waitMs: Long = 20_000): HostLink? {
         fun live() = cmd?.takeIf { it.isOpen && _state.value == ConnState.Connected }
         live()?.let { return it }
         connect()
@@ -810,7 +845,7 @@ class VantageViewModel(app: Application) : AndroidViewModel(app) {
      * After a command got no reply: checks the connection with a quick VERSION. If that isn't answered
      * either, the link is dead, so it's closed at once and the session reconnects.
      */
-    private suspend fun linkAlive(client: CommandClient, since: Long): Boolean {
+    private suspend fun linkAlive(client: HostLink, since: Long): Boolean {
         if (!client.isOpen) return false
         if (client.lastReceivedMs >= since) return true // data kept coming: slow, not dead
         val ok = try {

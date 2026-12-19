@@ -81,9 +81,22 @@ Needs Android 8.0 (API 26) or newer.
 - **Set RemoteVantage up at home, on your own Wi-Fi.** The first certificate it sees is trusted, so let that be your controller's.
 - Use the app at home first: the controller's certificate is then remembered on your own network.
 
+### Only the Equinox app's port is forwarded (41101)
+
+Many installers forward only the port the official **Equinox** app uses (41101) plus the config port 2001. RemoteVantage can control the house through that port too: it speaks the Equinox app's own protocol.
+
+1. In **RemoteVantage → Settings**, enter the **remote address** and the **Equinox passcode** (the same passcode you type in the Equinox app; your installer set it in Design Center as the *Equinox Mobile Passcode*).
+2. Save. If ports 3010/3001 don't answer but 41101 does, the app connects through it; the top bar shows *"· Equinox port"*.
+
+Good to know:
+- The controller treats the phone as one more Equinox device, so it needs a **free Equinox license** on the controller (Equinox licenses are per device). If none is free, the Console tab shows the license reply; ask your dealer for one more.
+- The Equinox port is **unencrypted**, as it is for the Equinox app itself. A VPN (below) is more private.
+- There are no live status updates on this port: the app re-reads lights and blinds every 45 s and after each change.
+- The protocol isn't documented by Vantage. It was worked out from the Equinox app (see the [spec](docs/SPEC.md#24-equinox-port-41101)); every message is shown in the Console tab, which is what to send when something doesn't work.
+
 ### No access to the router (Tailscale)
 
-The controller's **config port (2001/2010) can only read the device list; it can't switch anything** (checked on firmware 3.6.0.7: device calls on it return nothing). Control needs port 3010 or 3001. If you can't forward those, use Tailscale: it needs **no router changes**, because each device makes its own outgoing connection. It's free for personal use.
+The controller's **config port (2001/2010) can only read the device list; it can't switch anything** (checked on firmware 3.6.0.7: device calls on it return nothing). Control needs port 3010 or 3001, or the Equinox port 41101 (above). If none of those is forwarded, use Tailscale: it needs **no router changes**, because each device makes its own outgoing connection. It's free for personal use.
 
 1. **A device that stays at home**, on the home Wi-Fi and plugged in: an old Android phone or tablet, an Android TV, an Apple TV, or any always-on computer.
 2. Install **Tailscale** on it and sign in. Turn on **Subnet routing** (Android: avatar → Settings → Subnet routing → Add route; Apple TV: Subnet Router) and add your home network, e.g. `192.168.1.0/24`.

@@ -82,9 +82,13 @@
 48. **Every connection a phone abandons is still open on the server.** A flapping network strands one per blip; with a connection limit that locks the app out. Debounce reconnects, and explain the lockout rather than show "Socket closed".
 49. **A fault-injecting simulator finds what reading code doesn't.** The 8 s-latency and network-flapping bugs only showed up under injected faults.
 
+50. **When the vendor's app works and yours doesn't, find out which door it uses.** The "router can't be changed" dead end was really "the router forwards a different port": the vendor's install guide named it (41101), and the vendor's own app showed how to talk through it.
+51. **A Qt app carries its protocol in plain sight.** Exported C++ symbols, moc class info (`IID_1 = Client`, `MID_1 = challenge(...)`) and `MethodID` enums gave interface and method numbers directly; only framing and the passcode handshake needed reading the machine code.
+52. **Translate, don't fork.** Making the new link accept the same host commands as the old one kept every screen, retry and optimistic update working unchanged.
+
 ## Next time / ideas
 
-- Confirm RemoteVantage from outside the house, once the router forwards 2010 and 3010.
+- Confirm RemoteVantage from outside the house through the Equinox port (41101): sign-in, license, control, and which reply field carries getter values.
 - Confirm the thermostat on the real CC-STAT. If any value stays "—", the Console tab shows which `Thermostat.Get…` call returned `R:ERROR`.
 - Possible features:
   - Fan speeds on HVAC gateway zones (aiovantage's `FanInterface`)
