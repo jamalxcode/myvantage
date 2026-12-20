@@ -462,3 +462,13 @@ The screens, settings storage and discovery were read again (no bugs found), and
 
 **Remaining limit:** connections stranded by a phone that lost its network stay open on the controller until it times them out. With a harsh on/off network and a 2-connection limit they can block a reconnect for a while; the app explains this and reconnects by itself once they're freed. The real controller's limit is unknown.
 
+## 26. Other ways to send commands: voice, calls, SMS, WhatsApp, a companion phone
+
+The owner asked a series of "is it possible" questions (no code), because reaching the house from outside with the controller's credentials doesn't always work:
+
+- **"Can the app answer the phone and use AI to hear my voice and do the settings?"** Not on a normal phone: an app can pick up a call but, since Android 10, can't hear the call audio. Alternatives: a mic button in the app (speech recognition plus AI mapping to devices), a phone number run by a telephony service with an AI voice agent forwarding to a device at home, or "Hey Google" through Home Assistant.
+- **"Can the app answer SMS and do the commands?"** Yes: a spare phone with its own SIM at home receives texts, acts and replies. Allow-list of numbers plus a PIN, because sender numbers can be faked.
+- **"Can it read WhatsApp and do the commands?"** Yes, indirectly: read WhatsApp's notifications and reply through their Reply button. Free and hard to fake, but fragile across WhatsApp updates. The official WhatsApp Business service works too but needs a server; unofficial WhatsApp Web tools risk a ban.
+- **"Can a companion app on an Android at home take my commands? Give me 10 suggestions."** Yes. The companion stays on the house Wi-Fi with one local connection to the controller and receives commands through channels that need only outgoing connections: no router changes, no credentials from outside, no stranded connection slots. Ten channels were ranked; the recommendation is **Tailscale** (keeps the full RemoteVantage app) plus a **Telegram bot** as backup, with remote screen control of a home tablet as a no-code stopgap.
+
+Everything, including implementation notes (extracting the session from the ViewModel into a service, a shared command parser, per-channel notes, security rules, test plan and build order), is in [IDEAS.md](IDEAS.md). Nothing is built yet.

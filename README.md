@@ -248,6 +248,7 @@ CI runs them before every release:
 - Blind position reporting may vary by blind type (e.g. some Somfy children).
 - `targetSdk` is 35. Raising it to 37+ turns on Android 17's local network protection, and the app would then have to request `ACCESS_LOCAL_NETWORK`.
 - **Connection slots:** a phone that loses its network leaves its connection open on the controller until the controller times it out. If the network switches on and off every few seconds and the controller allows only a few connections, these leftovers can block a reconnect for a while. The app explains this on screen and connects by itself once the controller frees them. The real controller's limit is unknown.
+- **Ideas for more reliable remote control** (a companion phone at home, messaging and voice) are written up in [docs/IDEAS.md](docs/IDEAS.md); none is built yet.
 - Not yet supported: fan speeds on HVAC gateway zones, RGB / color-temperature loads, sensors, keypad buttons, GMem variables. aiovantage covers all of these and is the reference for adding them.
 
 ## Version history
@@ -275,6 +276,7 @@ Every push builds a release, so the numbers skip; these are the milestones. Deta
 
 - [docs/SPEC.md](docs/SPEC.md): the full specification of both apps. It covers scope, both controller protocols message by message, timeouts and limits, app behaviour, UI, data and security, tests, and the release process.
 - [docs/CONVERSATION.md](docs/CONVERSATION.md): how the app was built, request by request, with the decisions made along the way.
+- [docs/IDEAS.md](docs/IDEAS.md): design ideas and implementation notes, not built yet: a companion phone at home that takes commands from outside (Telegram, Tailscale, MQTT, SMS, WhatsApp and more), voice control, and why answering phone calls isn't feasible.
 - [docs/LESSONS-LEARNED.md](docs/LESSONS-LEARNED.md): what went wrong or surprised us, and what to do next time.
 - [tools/fake_vantage.py](tools/fake_vantage.py): a simulated controller for testing without the real one with `--tls`, `--no-echo` and `--classic-thermo` modes (see the spec, §6.2).
 
