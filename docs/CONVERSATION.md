@@ -472,3 +472,12 @@ The owner asked a series of "is it possible" questions (no code), because reachi
 - **"Can a companion app on an Android at home take my commands? Give me 10 suggestions."** Yes. The companion stays on the house Wi-Fi with one local connection to the controller and receives commands through channels that need only outgoing connections: no router changes, no credentials from outside, no stranded connection slots. Ten channels were ranked; the recommendation is **Tailscale** (keeps the full RemoteVantage app) plus a **Telegram bot** as backup, with remote screen control of a home tablet as a no-code stopgap.
 
 Everything, including implementation notes (extracting the session from the ViewModel into a service, a shared command parser, per-channel notes, security rules, test plan and build order), is in [IDEAS.md](IDEAS.md). Nothing is built yet.
+
+### 26a. A failed build while publishing the ideas
+
+The documentation-only push failed CI: two tests depended on timing and failed on a busy machine (reproduced locally by running both flavors' tests at once).
+
+- `EquinoxLinkTest.realControllerSequence` gave the link a fixed 200 ms to ask for its license; it now waits up to 3 s.
+- `controllerHangingUpAtOnceIsExplained` sometimes saw "connection reset" instead of a clean close: the app's first command crossed the controller's close. A real controller can do the same, so this was an app gap, not only a test one: a reset before the controller has sent anything is now explained as a hang-up (possibly no free connection slots), like a clean close. New test `controllerResettingAtOnceIsExplained` forces a reset; it fails on the old code and passes now.
+
+72 tests; six back-to-back runs of both flavors passed. Released as v1.0.39.

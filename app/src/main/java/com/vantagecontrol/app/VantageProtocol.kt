@@ -198,6 +198,9 @@ internal fun friendlyError(e: Throwable, host: String, port: Int): Throwable = w
 }
 
 /** Short reason from a socket error; Android's messages embed long errno text. */
+/** [socketReason]s that mean the other side dropped the connection. */
+internal val HANG_UP_REASONS = setOf("connection reset", "connection closed")
+
 internal fun socketReason(e: Throwable): String {
     val m = e.message.orEmpty()
     return when {
@@ -591,6 +594,9 @@ class CommandClient(
     @Volatile override var lastReceivedMs: Long = nowMs()
         private set
 
+    /** Whether the controller has sent anything on this connection yet. */
+    @Volatile private var gotData = false
+
     override suspend fun connect() {
         val sock = withContext(Dispatchers.IO) {
             openSocket(s.host, s.commandPort, s.useTls, s.connectTimeoutMs, s.pins).also {
@@ -609,6 +615,7 @@ class CommandClient(
                     // Status lines are short; a megabyte without a newline is a broken stream, not a reply.
                     val line = input.readUntil(NL, limit = 1 shl 20).trim()
                     lastReceivedMs = nowMs()
+                    gotData = true
                     if (line.isEmpty()) continue
                     if (line.startsWith("R:")) {
                         // Under the same lock as a timing-out send, so a reply is either delivered or the
@@ -640,8 +647,12 @@ class CommandClient(
             login()
         } catch (e: VantageException) {
             if (e is LoginException) throw e
-            val why = if (disconnected.isCompleted) disconnected.getCompleted() else null
-            if (why is ClosedByControllerException) throw VantageException(
+            val why = if (disconnected.isCompleted) disconnected.getCompleted() else e
+            // A controller that drops the connection before saying anything: a clean close, or a reset when
+            // our first command crossed its close.
+            val hungUp = why is ClosedByControllerException ||
+                (!gotData && why?.cause is IOException && socketReason(why.cause!!) in HANG_UP_REASONS)
+            if (hungUp) throw VantageException(
                 "The controller hung up as soon as the app connected. It may have reached its limit of open " +
                     "connections, for example ones left over after a phone lost its network; it frees them after " +
                     "a while. The app keeps trying.", e)

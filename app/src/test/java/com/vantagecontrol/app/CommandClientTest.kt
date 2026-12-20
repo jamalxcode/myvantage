@@ -280,4 +280,14 @@ class CommandClientTest {
             c.close()
         }
     }
+
+    @Test fun controllerResettingAtOnceIsExplained() = runBlocking {
+        // Same, but the controller resets the connection (RST) instead of closing it cleanly.
+        FakeController { c -> c.socket.setSoLinger(true, 0); c.socket.close() }.use { fake ->
+            val c = CommandClient(settings(fake.port), scope)
+            val e = runCatching { c.connect() }.exceptionOrNull()
+            assertTrue("$e", e is VantageException && e !is LoginException && e.message!!.contains("hung up"))
+            c.close()
+        }
+    }
 }

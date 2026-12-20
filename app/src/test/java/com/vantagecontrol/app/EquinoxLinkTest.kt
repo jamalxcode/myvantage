@@ -267,8 +267,11 @@ class EquinoxLinkTest {
             assertTrue(got.any { it == "<0:0-1:1.5()=4242>" })
             assertTrue(got.any { it == "<0:0-2:1.4(&1,&6,&13)=0>" })
             assertTrue(got.none { it.startsWith("<0:0:1.11") }) // no reply to a one-way alert
-            Thread.sleep(200)
-            assertTrue(got.any { Regex("<0:0-\\d+:0\\.7\\(1\\)>").matches(it) }) // license asked for after acceptance
+            // License asked for after acceptance: give a slow machine up to 3 s.
+            val license = Regex("<0:0-\\d+:0\\.7\\(1\\)>")
+            val until = System.currentTimeMillis() + 3_000
+            while (got.none { license.matches(it) } && System.currentTimeMillis() < until) Thread.sleep(20)
+            assertTrue(got.any { license.matches(it) })
             l.close()
         }
     }

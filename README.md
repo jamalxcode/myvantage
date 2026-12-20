@@ -33,7 +33,7 @@ Needs Android 8.0 (API 26) or newer.
 | Confirmed on a real controller | InFusion, firmware 3.6.0.7: lights, shutters, curtains |
 | Tested on the simulator only | Thermostats (CC-STAT), systems with more than one controller, RemoteVantage (remote access still needs the router set up) |
 | RemoteVantage needs | Router forwarding ports 2010 and 3010 to the controller (see [Setup](#setup)), or only the Equinox app's port 41101 plus 2001 (see [Equinox port](#only-the-equinox-apps-port-is-forwarded-41101)) |
-| Automated tests | 71, run by CI before every release |
+| Automated tests | 72, run by CI before every release |
 
 <img src="docs/climate-tab.png" alt="Climate tab" width="280" align="right">
 
@@ -223,7 +223,7 @@ app/src/remote/res/      RemoteVantage's icon colour
 
 ### Tests
 
-`app/src/test` has 71 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
+`app/src/test` has 72 unit tests that run the protocol clients against a scripted **fake controller** over real sockets. They cover:
 - login success, failure and "required" (including a controller that hangs up)
 - paging through objects, malformed objects, and systems with several controllers
 - dropped connections, silent controllers and timeouts
@@ -257,6 +257,7 @@ Every push builds a release, so the numbers skip; these are the milestones. Deta
 
 | Version | What changed |
 |---|---|
+| v1.0.39 | A controller that resets the connection as soon as the app connects is explained like one that hangs up (no free connection slots), instead of a bare "connection reset"; two timing-sensitive tests made reliable; design ideas for remote control ([IDEAS.md](docs/IDEAS.md)) |
 | v1.0.36 | Bug review: a cancelled connection attempt can no longer show a stale error or overwrite the device list; reconnecting really waits for a flapping network to settle; a certificate is remembered only after a successful login; a device-list hang-up without a username is retried, not reported as a bad login; a failed controller in a multi-controller system is skipped for the rest of the load; heating/cooling status updates even with a chatty room sensor; a reply arriving exactly at the timeout is no longer lost; a write stuck on a dead link is cut off |
 | v1.0.30–35 | RemoteVantage can control the house through the Equinox app's port (41101) when the router forwards only that (see [above](#only-the-equinox-apps-port-is-forwarded-41101)) |
 | v1.0.28 | Second robustness pass: a slow link isn't mistaken for a dead one; waits for a flapping network to settle; explains a controller that hangs up (no free connection slots); retries at most 15 s apart; connecting watchdog; odd status lines can't end the session |
